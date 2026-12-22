@@ -12,13 +12,21 @@ Nothing else in the system gets to talk to the internet directly.
 """
 
 import hashlib
+import http.client
 import json
+import ssl
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+DEFAULT_HEADERS = {
+    "Accept-Encoding": "identity",
+    "User-Agent": "TexaTenet-Gate/0.1",
+}
+
+REDIRECT_CODES = (301, 302, 303, 307, 308)
 
 
 def _now():
@@ -106,12 +114,26 @@ class Gate:
             time.sleep(wait)
         self._last_request = time.monotonic()
 
+    def _open_connection(self, url, timeout):
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+
+        if parts.scheme == "https":
+            port = parts.port or 443
+            context = ssl.create_default_context()
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+
+        port = parts.port or 80
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
     def fetch(self, url, method="GET", body=None, headers=None, timeout=15):
         """
         Make a web request, but only after checking it is allowed.
 
+        Redirects are followed BY HAND, so every hop is checked
+        against the approved list before we touch it.
+
         Saves a full record of what happened, whether it was allowed or not.
-        Returns that record.
         """
         record = {
             "timestamp": _now(),
@@ -131,7 +153,6 @@ class Gate:
         try:
             current = url
 
-            # Follow redirects by hand so we can check every hop against the list.
             for _ in range(self.max_redirects + 1):
                 record["final_url"] = current
 
@@ -151,22 +172,28 @@ class Gate:
 
                 self._wait_for_rate_limit()
 
-                request = urllib.request.Request(
-                    current,
-                    method=method.upper(),
-                    data=body,
-                    headers=headers or {},
-                )
+                parts = urllib.parse.urlsplit(current)
+                path = parts.path or "/"
+                if parts.query:
+                    path = path + "?" + parts.query
 
+                send_headers = dict(DEFAULT_HEADERS)
+                if headers:
+                    for key, value in headers.items():
+                        send_headers[key] = value
+
+                if isinstance(body, str):
+                    body = body.encode("utf-8")
+
+                connection = self._open_connection(current, timeout)
                 try:
-                    with urllib.request.urlopen(request, timeout=timeout) as response:
-                        status = response.status
-                        raw = response.read()
-                        resp_headers = {k.lower(): v for k, v in response.headers.items()}
-                except urllib.error.HTTPError as exc:
-                    status = exc.code
-                    raw = exc.read()
-                    resp_headers = {k.lower(): v for k, v in exc.headers.items()}
+                    connection.request(method.upper(), path, body=body, headers=send_headers)
+                    response = connection.getresponse()
+                    status = response.status
+                    raw = response.read()
+                    resp_headers = {k.lower(): v for k, v in response.getheaders()}
+                finally:
+                    connection.close()
 
                 hop["status"] = status
                 record["status"] = status
@@ -175,7 +202,7 @@ class Gate:
                 record["response_preview"] = raw[:500].decode("utf-8", "replace")
 
                 location = resp_headers.get("location")
-                if status in (301, 302, 303, 307, 308) and location:
+                if status in REDIRECT_CODES and location:
                     current = urllib.parse.urljoin(current, location)
                     continue
 
