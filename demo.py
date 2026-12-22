@@ -1,17 +1,16 @@
-# re-run
-
 """
 A demonstration you can watch.
 
-This runs the whole pipeline against a real website on the public internet:
+Runs the whole pipeline against a real website on the public internet:
 
-    approved list -> the Gate -> the tool -> the Notebook -> a readable summary
+    approved list -> the Gate -> the tool -> the Notebook -> the Brain -> a plan
 
-GitHub runs this for us automatically.
+GitHub runs this automatically whenever we save one of these files.
 """
 
 import json
 
+import brain
 import gate
 import notebook
 import scanner
@@ -24,7 +23,7 @@ SCOPE = {
     "approved_domains": [DEMO_DOMAIN],
     "approved_hosts": [],
     "approved_ips": [],
-    "max_requests_per_second": 5,
+    "max_requests_per_second": 10,
     "evidence_dir": "evidence",
     "max_redirects": 5,
 }
@@ -38,37 +37,39 @@ def main():
     traffic = gate.Gate("scope.json")
 
     print("=" * 60)
-    print(f"TexaTenet demo - looking for web addresses at {DEMO_DOMAIN}")
+    print(f"TexaTenet demo - scanning {DEMO_DOMAIN}")
     print("=" * 60)
     print()
 
-    urls = scanner.candidate_urls(DEMO_DOMAIN, scanner.STARTER_WORDS[:20])
-    print(f"Trying {len(urls)} names. Only {DEMO_DOMAIN} is approved.")
+    print(f"Approved scope: *.{DEMO_DOMAIN}")
+    print(f"Trying {len(scanner.STARTER_WORDS)} names.")
     print()
 
-    results = scanner.probe(traffic, urls)
+    results = scanner.probe(traffic, urls=scanner.candidate_urls(DEMO_DOMAIN))
 
+    found = 0
     for result in results:
-        host = result["host"]
-
         if result["answered"]:
-            title = result["title"]
-            print(f"  FOUND   {host:<28} status {result['status']}  {title}")
+            found += 1
+            print(f"  FOUND   {result['host']:<28} status {result['status']}")
 
             book.add_asset({
-                "host": host,
+                "host": result["host"],
                 "url": result["url"],
                 "status": result["status"],
-                "title": title,
+                "title": result["title"],
                 "server": result["server"],
                 "source": "subdomain_scan",
             })
-        else:
-            print(f"  nothing {host}")
 
     print()
-    print(book.summary())
+    print(f"{found} of {len(results)} names had something at them.")
+    print(f"{len(results) - found} had nothing there.")
+    print()
+
+    print(brain.plan(book.hosts(), DEMO_DOMAIN))
 
 
 if __name__ == "__main__":
     main()
+
