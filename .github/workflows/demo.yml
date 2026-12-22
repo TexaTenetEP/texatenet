@@ -1,0 +1,21 @@
+name: demo
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "gate.py"
+      - "notebook.py"
+      - "scanner.py"
+      - "demo.py"
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run the demo
+        run: python demo.py
