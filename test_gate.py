@@ -24,6 +24,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/redirect-out":
             self.send_response(302)
             self.send_header("Location", "http://notapproved.example/steal")
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
 
