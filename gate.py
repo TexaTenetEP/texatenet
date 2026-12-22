@@ -199,7 +199,9 @@ class Gate:
                 record["status"] = status
                 record["response_bytes"] = len(raw)
                 record["response_sha256"] = hashlib.sha256(raw).hexdigest()
-                record["response_preview"] = raw[:500].decode("utf-8", "replace")
+                record["response_headers"] = resp_headers
+                record["response_preview"] = raw[:2000].decode("utf-8", "replace")
+
 
                 location = resp_headers.get("location")
                 if status in REDIRECT_CODES and location:
