@@ -1,0 +1,197 @@
+"""
+The Gate.
+
+Every web request TexaTenet makes goes through this. It does four jobs:
+
+1. Only allow requests to places on the approved list (the "scope").
+2. Slow requests down so we don't overwhelm the customer's systems.
+3. Save proof of every request and response.
+4. Stop everything instantly when the kill switch is thrown.
+
+Nothing else in the system gets to talk to the internet directly.
+"""
+
+import hashlib
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Gate:
+    def __init__(self, scope_path="scope.json", evidence_dir=None, kill_file="KILLED"):
+        with open(scope_path) as f:
+            self.scope = json.load(f)
+
+        self.approved_hosts = {str(h).lower() for h in self.scope.get("approved_hosts", [])}
+        self.approved_domains = [
+            str(d).lower().lstrip(".") for d in self.scope.get("approved_domains", [])
+        ]
+        self.approved_ips = {str(ip) for ip in self.scope.get("approved_ips", [])}
+        self.max_redirects = int(self.scope.get("max_redirects", 5))
+
+        requests_per_second = float(self.scope.get("max_requests_per_second", 2))
+        self.min_interval = 1.0 / requests_per_second
+        self._last_request = 0.0
+
+        self.evidence_dir = Path(evidence_dir or self.scope.get("evidence_dir", "evidence"))
+        self.evidence_dir.mkdir(parents=True, exist_ok=True)
+
+        self.kill_file = Path(kill_file)
+
+    # ---------------------------------------------------------------- off switch
+
+    def is_killed(self):
+        return self.kill_file.exists()
+
+    def kill(self):
+        self.kill_file.write_text("killed at " + _now() + "\n")
+
+    def resume(self):
+        if self.kill_file.exists():
+            self.kill_file.unlink()
+
+    # ------------------------------------------------------------- scope checks
+
+    def check(self, url):
+        """
+        Return (allowed, reason).
+
+        A URL is allowed if its host is:
+          - on the exact approved host list, OR
+          - a subdomain of an approved domain, OR
+          - on the approved IP list.
+
+        Everything else is blocked.
+        """
+        if self.is_killed():
+            return False, "kill switch is on"
+
+        try:
+            parsed = urllib.parse.urlsplit(url)
+        except ValueError:
+            return False, "could not read the URL"
+
+        if parsed.scheme not in ("http", "https"):
+            return False, f"unsupported scheme '{parsed.scheme}'"
+
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return False, "no hostname in the URL"
+
+        if host in self.approved_hosts:
+            return True, "exact host match"
+
+        for domain in self.approved_domains:
+            if host == domain or host.endswith("." + domain):
+                return True, f"subdomain of approved domain '{domain}'"
+
+        if host in self.approved_ips:
+            return True, "approved IP"
+
+        return False, f"'{host}' is not on the approved list"
+
+    # ------------------------------------------------------------------ requests
+
+    def _wait_for_rate_limit(self):
+        wait = self.min_interval - (time.monotonic() - self._last_request)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_request = time.monotonic()
+
+    def fetch(self, url, method="GET", body=None, headers=None, timeout=15):
+        """
+        Make a web request, but only after checking it is allowed.
+
+        Saves a full record of what happened, whether it was allowed or not.
+        Returns that record.
+        """
+        record = {
+            "timestamp": _now(),
+            "method": method.upper(),
+            "requested_url": url,
+            "final_url": url,
+            "hops": [],
+            "allowed": False,
+            "reason": "",
+            "status": None,
+            "response_bytes": 0,
+            "response_sha256": hashlib.sha256(b"").hexdigest(),
+            "response_preview": "",
+            "error": "",
+        }
+
+        try:
+            current = url
+
+            # Follow redirects by hand so we can check every hop against the list.
+            for _ in range(self.max_redirects + 1):
+                record["final_url"] = current
+
+                allowed, reason = self.check(current)
+                record["allowed"] = allowed
+                record["reason"] = reason
+
+                hop = {"url": current, "allowed": allowed, "reason": reason, "status": None}
+                record["hops"].append(hop)
+
+                if not allowed:
+                    return self._write(record)
+
+                if self.is_killed():
+                    record["reason"] = "kill switch is on"
+                    return self._write(record)
+
+                self._wait_for_rate_limit()
+
+                request = urllib.request.Request(
+                    current,
+                    method=method.upper(),
+                    data=body,
+                    headers=headers or {},
+                )
+
+                try:
+                    with urllib.request.urlopen(request, timeout=timeout) as response:
+                        status = response.status
+                        raw = response.read()
+                        resp_headers = {k.lower(): v for k, v in response.headers.items()}
+                except urllib.error.HTTPError as exc:
+                    status = exc.code
+                    raw = exc.read()
+                    resp_headers = {k.lower(): v for k, v in exc.headers.items()}
+
+                hop["status"] = status
+                record["status"] = status
+                record["response_bytes"] = len(raw)
+                record["response_sha256"] = hashlib.sha256(raw).hexdigest()
+                record["response_preview"] = raw[:500].decode("utf-8", "replace")
+
+                location = resp_headers.get("location")
+                if status in (301, 302, 303, 307, 308) and location:
+                    current = urllib.parse.urljoin(current, location)
+                    continue
+
+                return self._write(record)
+
+            record["error"] = "too many redirects"
+            return self._write(record)
+
+        except Exception as exc:
+            record["error"] = f"{type(exc).__name__}: {exc}"
+            return self._write(record)
+
+    # ------------------------------------------------------------------- evidence
+
+    def _write(self, record):
+        path = self.evidence_dir / "requests.jsonl"
+        with open(path, "a") as f:
+            f.write(json.dumps(record) + "\n")
+        return record
