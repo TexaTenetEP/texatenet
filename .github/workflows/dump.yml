@@ -1,0 +1,20 @@
+name: dump
+
+on:
+  workflow_dispatch:
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Print every file in the repository
+        run: |
+          for f in $(git ls-files); do
+            echo ""
+            echo "########## FILE: $f ##########"
+            echo ""
+            cat "$f"
+          done
