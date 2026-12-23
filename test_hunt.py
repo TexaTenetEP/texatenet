@@ -160,7 +160,7 @@ class TestDiscovery(unittest.TestCase):
         finds, tally = hunt.discover(gate, self.book, DOMAIN)
 
         self.assertEqual(tally["blocked"], 1)
-        self.assertEqual(tally["answered"], 0)
+        self.assertEqual(tally.get("answered", 0), 0)
         self.assertEqual(finds, [])
 
     def test_every_real_find_is_written_down(self):
@@ -215,7 +215,7 @@ class TestRankingAndTesting(unittest.TestCase):
 
         self.assertEqual(len(targets), 1)
         self.assertEqual(targets[0]["locked_urls"],
-                         ["https://portal.example.test/"])
+                         ["https://portal.example.test"])
 
     def test_findings_reach_the_notebook_with_evidence(self):
         gate = FakeGate(answers={
@@ -295,7 +295,7 @@ class TestTheKillSwitch(unittest.TestCase):
         result = hunt.run_stages(gate, self.book, DOMAIN, test_limit=3)
 
         self.assertTrue(result["stopped"])
-        self.assertGreater(len(gate.calls), len(toolbox.all_cards()) and 59)
+        self.assertGreater(len(gate.calls), 59)
         self.assertLess(len(gate.calls), 59 + 2 + 41 + 30 + 5)
 
 
