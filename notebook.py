@@ -2,12 +2,18 @@
 The Notebook.
 
 Everything TexaTenet learns gets written here: the web addresses we find,
-and the findings we prove.
+the findings we prove, and the events the platform itself ran.
 
 It is a simple text file with one record per line. That means:
   - you can open it and read it
   - nothing is ever silently overwritten
   - it is easy to back up and easy to check by hand
+
+There are three kinds of record, kept in three separate buckets:
+  asset    something we found: a web address, an API, a server
+  finding  something we proved: a weakness with evidence behind it
+  event    something the platform did: a hunt started, a tool broke,
+           the kill switch was thrown
 """
 
 import json
@@ -38,6 +44,16 @@ class Notebook:
         """A finding is something we proved: a weakness with evidence behind it."""
         return self._append({"record_type": "finding", **finding})
 
+    def add_event(self, kind, **fields):
+        """
+        An event is something the platform did to itself: a hunt started,
+        a discovery finished, a tool broke, a run was stopped.
+
+        Events are not findings and not assets. They are kept apart so a
+        human can always see what was actually run, and when.
+        """
+        return self._append({"record_type": "event", "event": kind, **fields})
+
     # -------------------------------------------------------------- reading
 
     def read(self):
@@ -59,6 +75,9 @@ class Notebook:
     def findings(self):
         return [r for r in self.read() if r.get("record_type") == "finding"]
 
+    def events(self):
+        return [r for r in self.read() if r.get("record_type") == "event"]
+
     def hosts(self):
         """One entry per unique web address, in the order we found them."""
         seen = {}
@@ -74,6 +93,7 @@ class Notebook:
         """A short human-readable summary of everything in the notebook."""
         assets = self.hosts()
         findings = self.findings()
+        events = self.events()
 
         lines = []
         lines.append("=" * 60)
@@ -94,8 +114,11 @@ class Notebook:
 
         for finding in findings:
             severity = finding.get("severity", "?")
-            title = finding.get("title", "(untitled)")
-            lines.append(f"  - [{severity}] {title}")
+            what = finding.get("what") or finding.get("title") or "(untitled)"
+            lines.append(f"  - [{severity}] {what}")
+
+        lines.append("")
+        lines.append(f"Platform events recorded: {len(events)}")
 
         lines.append("")
         return "\n".join(lines)
