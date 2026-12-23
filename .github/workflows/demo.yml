@@ -7,7 +7,9 @@ on:
       - "gate.py"
       - "notebook.py"
       - "scanner.py"
+      - "brain.py"
       - "demo.py"
+      - ".github/workflows/demo.yml"
 
 jobs:
   demo:
@@ -19,3 +21,13 @@ jobs:
           python-version: "3.12"
       - name: Run the demo
         run: python demo.py
+      - name: Save the results so we can download them
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: texatenet-results
+          path: |
+            notebook.jsonl
+            scope.json
+            evidence/
+          if-no-files-found: warn
