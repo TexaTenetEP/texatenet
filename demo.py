@@ -16,7 +16,7 @@ import notebook
 import scanner
 
 
-DEMO_DOMAIN = "texatenet.com"
+DEMO_DOMAIN = "github.com"
 
 SCOPE = {
     "engagement": "demo",
@@ -47,24 +47,37 @@ def main():
 
     results = scanner.probe(traffic, urls=scanner.candidate_urls(DEMO_DOMAIN))
 
-    found = 0
-    for result in results:
-        if result["answered"]:
-            found += 1
-            print(f"  FOUND   {result['host']:<28} status {result['status']}")
+    answered = [r for r in results if r["outcome"] == "answered"]
+    not_found = [r for r in results if r["outcome"] == "not-found"]
+    blocked = [r for r in results if r["outcome"] == "blocked"]
+    errored = [r for r in results if r["outcome"] == "error"]
 
-            book.add_asset({
-                "host": result["host"],
-                "url": result["url"],
-                "status": result["status"],
-                "title": result["title"],
-                "server": result["server"],
-                "source": "subdomain_scan",
-            })
+    for result in answered:
+        extra = []
+        if result["title"]:
+            extra.append(f"title: {result['title']}")
+        if result["server"]:
+            extra.append(f"server: {result['server']}")
+        detail = ("   " + " | ".join(extra)) if extra else ""
+
+        print(f"  FOUND   {result['host']:<28} status {result['status']}{detail}")
+
+        book.add_asset({
+            "host": result["host"],
+            "url": result["url"],
+            "status": result["status"],
+            "title": result["title"],
+            "server": result["server"],
+            "source": "subdomain_scan",
+        })
 
     print()
-    print(f"{found} of {len(results)} names had something at them.")
-    print(f"{len(results) - found} had nothing there.")
+    print(f"{len(answered)} of {len(results)} names had something really there.")
+    print(f"{len(not_found)} replied but had nothing useful (e.g. 404).")
+    if blocked:
+        print(f"{len(blocked)} were blocked by the Gate.")
+    if errored:
+        print(f"{len(errored)} could not be reached at all.")
     print()
 
     print(brain.plan(book.hosts(), DEMO_DOMAIN))
@@ -72,4 +85,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

@@ -38,6 +38,52 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class StatusHandler(BaseHTTPRequestHandler):
+    """
+    A fake website that returns whatever status code the path asks for.
+    A request to /404 replies 404, /401 replies 401, and so on.
+    Used to prove the scanner labels each outcome correctly.
+    """
+
+    def do_GET(self):
+        try:
+            code = int(self.path.strip("/"))
+        except ValueError:
+            code = 200
+
+        body = b"<html><head><title>Test</title></head><body>x</body></html>"
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Server", "TexaTenet-Test")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def _make_gate(approved_hosts=None, approved_domains=None, approved_ips=None,
+               requests_per_second=50):
+    tmp = tempfile.mkdtemp()
+
+    scope = {
+        "engagement": "test-engagement",
+        "approved_hosts": approved_hosts or [],
+        "approved_domains": approved_domains or [],
+        "approved_ips": approved_ips if approved_ips is not None else ["127.0.0.1"],
+        "max_requests_per_second": requests_per_second,
+        "evidence_dir": os.path.join(tmp, "evidence"),
+        "max_redirects": 3,
+    }
+
+    scope_path = os.path.join(tmp, "scope.json")
+    with open(scope_path, "w") as f:
+        json.dump(scope, f)
+
+    return gate.Gate(scope_path, kill_file=os.path.join(tmp, "KILLED"))
+
+
 # ------------------------------------------------------------------ notebook
 
 class TestNotebook(unittest.TestCase):
@@ -97,23 +143,12 @@ class TestScanner(unittest.TestCase):
         cls.server.shutdown()
 
     def make_gate(self, approved_hosts=None, approved_domains=None, requests_per_second=50):
-        tmp = tempfile.mkdtemp()
-
-        scope = {
-            "engagement": "test-engagement",
-            "approved_hosts": approved_hosts or [],
-            "approved_domains": approved_domains or [],
-            "approved_ips": ["127.0.0.1"],
-            "max_requests_per_second": requests_per_second,
-            "evidence_dir": os.path.join(tmp, "evidence"),
-            "max_redirects": 3,
-        }
-
-        scope_path = os.path.join(tmp, "scope.json")
-        with open(scope_path, "w") as f:
-            json.dump(scope, f)
-
-        return gate.Gate(scope_path, kill_file=os.path.join(tmp, "KILLED"))
+        return _make_gate(
+            approved_hosts=approved_hosts,
+            approved_domains=approved_domains,
+            approved_ips=["127.0.0.1"],
+            requests_per_second=requests_per_second,
+        )
 
     def test_candidate_urls_are_built_and_cleaned_up(self):
         urls = scanner.candidate_urls("Example.COM", ["api", "www", "api", ""])
@@ -146,3 +181,61 @@ class TestScanner(unittest.TestCase):
 
         self.assertEqual(results[0]["title"], "Home")
         self.assertEqual(results[0]["server"], "TexaTenet-Test")
+
+
+# ------------------------------------------------------- outcome classification
+
+class TestClassification(unittest.TestCase):
+    """BUG 1: a 404 or 400 must NOT be counted as a find."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(("127.0.0.1", 0), StatusHandler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def outcome_for(self, code):
+        traffic = _make_gate(approved_ips=["127.0.0.1"])
+        base = f"http://127.0.0.1:{self.port}"
+        result = scanner.probe(traffic, [f"{base}/{code}"])[0]
+        return result["outcome"]
+
+    def test_200_is_answered(self):
+        self.assertEqual(self.outcome_for(200), "answered")
+
+    def test_a_locked_401_is_answered(self):
+        self.assertEqual(self.outcome_for(401), "answered")
+
+    def test_a_locked_403_is_answered(self):
+        self.assertEqual(self.outcome_for(403), "answered")
+
+    def test_404_is_not_found(self):
+        self.assertEqual(self.outcome_for(404), "not-found")
+
+    def test_400_is_not_found(self):
+        self.assertEqual(self.outcome_for(400), "not-found")
+
+    def test_out_of_scope_is_blocked(self):
+        traffic = _make_gate(approved_domains=["example.com"], approved_ips=[])
+        result = scanner.probe(traffic, ["https://evil.com/"])[0]
+        self.assertEqual(result["outcome"], "blocked")
+
+    def test_could_not_connect_is_an_error(self):
+        # port 1 has nothing listening, so the connection fails
+        traffic = _make_gate(approved_ips=["127.0.0.1"])
+        result = scanner.probe(traffic, ["http://127.0.0.1:1/"])[0]
+        self.assertEqual(result["outcome"], "error")
+
+    def test_run_keeps_only_real_finds(self):
+        traffic = _make_gate(approved_ips=["127.0.0.1"])
+        base = f"http://127.0.0.1:{self.port}"
+
+        results = scanner.probe(traffic, [f"{base}/200", f"{base}/404", f"{base}/403"])
+        answered = [r for r in results if r["answered"]]
+
+        self.assertEqual(len(answered), 2)  # the 200 and the 403, not the 404
