@@ -16,7 +16,7 @@ import notebook
 import scanner
 
 
-DEMO_DOMAIN = "github.com"
+DEMO_DOMAIN = "texatenet.com"
 
 SCOPE = {
     "engagement": "demo",
