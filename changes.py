@@ -36,8 +36,8 @@ COLLAPSE_MINIMUM = 10
 
 # How far apart two answer sizes may be and still be the same answer.
 # A page that says "you have made too many requests" changes its length
-# by a byte or two every single time, and that does not make it a
-# different answer.
+# by a byte or two every time, and that does not make it a different
+# answer.
 SAME_ANSWER_SPREAD = 256
 
 # How many findings must vanish from one address before we call the
@@ -80,23 +80,9 @@ def size_of(record):
     return evidence.get("response_bytes")
 
 
-def _size_spread(records):
-    """
-    How far apart the answer sizes in one group are.
-
-    Returns None when there is nothing to compare.
-    """
-    sizes = []
-
-    for record in records:
-        size = size_of(record)
-        if isinstance(size, int) and not isinstance(size, bool):
-            sizes.append(size)
-
-    if not sizes:
-        return None
-
-    return max(sizes) - min(sizes)
+def _is_a_number(value):
+    """True for a real number, and not for True or False."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _answer_of(record):
@@ -107,6 +93,53 @@ def _answer_of(record):
     page came back.
     """
     return (status_of(record), size_of(record))
+
+
+def _largest_close_cluster(records, spread):
+    """
+    The biggest group of answers whose sizes are all close together.
+
+    A page that says "you have made too many requests" changes its
+    length by a byte or two every single time. Sorting by size and
+    keeping the longest run that fits inside the spread finds that
+    group, without being thrown off by answers that are genuinely a
+    different size.
+
+    Records with no size at all are always included, because we cannot
+    judge them, and over-explaining is better than under-explaining.
+    """
+    sized = []
+    unsized = []
+
+    for record in records:
+        size = size_of(record)
+
+        if _is_a_number(size):
+            sized.append((size, record))
+        else:
+            unsized.append(record)
+
+    if not sized:
+        return list(records)
+
+    sized.sort(key=lambda pair: pair[0])
+
+    best_start = 0
+    best_end = 0
+    start = 0
+
+    for end in range(len(sized)):
+        if sized[end][0] - sized[start][0] > spread:
+            start = end
+
+        if (end - start) > (best_end - best_start):
+            best_start = start
+            best_end = end
+
+    cluster = [pair[1] for pair in sized[best_start:best_end + 1]]
+    cluster.extend(unsized)
+
+    return cluster
 
 
 def split(known, produced, tested_hosts):
@@ -279,21 +312,22 @@ def suspect_piles(records, minimum=COLLAPSE_MINIMUM,
     Returns a list of rows, biggest first. Each row carries the codes
     of the findings inside it, so the caller can set them aside.
     """
-    by_host_tool = {}
+    groups = {}
+    order = []
 
     for record in records or []:
-        by_host_tool.setdefault((host_of(record), tool_of(record)),
-                                []).append(record)
+        key = (host_of(record), tool_of(record))
+
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+
+        groups[key].append(record)
 
     rows = []
 
-    for key, group in by_host_tool.items():
-        codes = set()
-        for record in group:
-            codes.add(code_of(record))
-
-        if len(codes) < minimum:
-            continue
+    for key in order:
+        group = groups[key]
 
         statuses = set()
         for record in group:
@@ -302,13 +336,17 @@ def suspect_piles(records, minimum=COLLAPSE_MINIMUM,
         if len(statuses) != 1:
             continue
 
-        gap = _size_spread(group)
+        cluster = _largest_close_cluster(group, spread)
 
-        if gap is not None and gap > spread:
+        codes = set()
+        for record in cluster:
+            codes.add(code_of(record))
+
+        if len(codes) < minimum:
             continue
 
-        sizes = [size_of(record) for record in group
-                 if isinstance(size_of(record), int)]
+        sizes = [size_of(record) for record in cluster
+                 if _is_a_number(size_of(record))]
 
         rows.append({
             "host": key[0],
@@ -376,7 +414,7 @@ def uniform_hosts(produced, minimum=UNIFORM_MINIMUM):
     answer to forty questions, which usually means something in front
     of the site is answering on the site's behalf.
 
-    Returns a list of {"host", "count", "status"}.
+    Returns a list of {"host", "count", "status", "smallest", "largest"}.
     """
     answers = {}
 
@@ -394,8 +432,7 @@ def uniform_hosts(produced, minimum=UNIFORM_MINIMUM):
         if len(statuses) != 1:
             continue
 
-        sizes = [size for status, size in given
-                 if isinstance(size, int)]
+        sizes = [size for status, size in given if _is_a_number(size)]
 
         if sizes and (max(sizes) - min(sizes)) > SAME_ANSWER_SPREAD:
             continue
@@ -606,3 +643,4 @@ def explain(change):
         lines.append("")
 
     return "\n".join(lines)
+
