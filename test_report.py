@@ -96,10 +96,21 @@ def a_live_result():
     }
 
 
+def an_empty_store():
+    """
+    A decision file that holds nothing.
+
+    A fresh store points at decisions.jsonl in the working directory,
+    which may or may not exist on whoever runs the tests. This one is
+    always empty, so the tests never depend on the machine.
+    """
+    return decisions.DecisionStore(
+        str(Path(tempfile.mkdtemp()) / "decisions.jsonl"))
+
+
 def a_store_with(code, decision, reason):
     """A decision file holding exactly one decision."""
-    store = decisions.DecisionStore(
-        str(Path(tempfile.mkdtemp()) / "decisions.jsonl"))
+    store = an_empty_store()
     store.decide(code, decision, reason)
     return store
 
@@ -328,6 +339,11 @@ class TestHumanDecisions(unittest.TestCase):
     down somewhere. Otherwise the customer decides something and the
     platform keeps counting it anyway, which is the nagging problem
     decisions.jsonl exists to solve.
+
+    These assertions are written against the exact markup, not against
+    a phrase. The decision box repeats the finding's own sentence, so a
+    test looking for the sentence alone would pass whether or not the
+    finding was really left out of the proved list.
     """
 
     def test_a_written_off_finding_is_not_counted_as_real(self):
@@ -356,6 +372,12 @@ class TestHumanDecisions(unittest.TestCase):
         self.assertIn("one rate limiter, not a door", text)
 
     def test_a_written_off_finding_is_not_listed_as_proved(self):
+        """
+        The proved list is checked by its own markup. A plain
+        '<p class="what">a locked door</p>' can only come from the
+        proved list, because the decision box prefixes the sentence
+        with the decision.
+        """
         record = one_finding("a.test", "a locked door", code="code-one")
         book = make_book([record])
         store = a_store_with("code-one", decisions.FALSE_POSITIVE,
@@ -364,7 +386,9 @@ class TestHumanDecisions(unittest.TestCase):
         text = report.render(report.notebook_result(book, DOMAIN), book,
                              store)
 
-        self.assertNotIn("a locked door</p>", text)
+        self.assertIn('<p class="what">false positive &mdash; a locked door'
+                      "</p>", text)
+        self.assertNotIn('<p class="what">a locked door</p>', text)
 
     def test_a_confirmed_finding_is_still_counted_as_real(self):
         record = one_finding("a.test", "a locked door", code="code-one")
@@ -385,13 +409,33 @@ class TestHumanDecisions(unittest.TestCase):
 
         counts = report.honest_counts(book,
                                       changes.analyse([record], [], [], []),
-                                      a_store_with("other", decisions.CONFIRMED,
+                                      a_store_with("other",
+                                                   decisions.CONFIRMED,
                                                    "something else"))
 
         self.assertEqual(counts["real"], 1)
         self.assertEqual(counts["decided"], 0)
 
-    def test_no_decisions_means_no_decision_box_on_the_page(self):
+    def test_no_decisions_at_all_means_no_decision_box(self):
+        """
+        An empty store, not a store holding an unrelated decision. The
+        earlier version of this test handed itself a confirmed decision
+        and then complained that the box appeared.
+        """
+        record = one_finding("a.test", "a locked door", code="code-one")
+        book = make_book([record])
+
+        text = report.render(report.notebook_result(book, DOMAIN), book,
+                             an_empty_store())
+
+        self.assertNotIn("What a human has already decided", text)
+
+    def test_a_decision_about_something_else_is_still_printed(self):
+        """
+        A decision is attached to a finding code, never to a run. A
+        decision about a finding this notebook does not hold is still a
+        fact, and it is still shown rather than quietly dropped.
+        """
         record = one_finding("a.test", "a locked door", code="code-one")
         book = make_book([record])
 
@@ -399,7 +443,8 @@ class TestHumanDecisions(unittest.TestCase):
                              a_store_with("other", decisions.CONFIRMED,
                                           "something else"))
 
-        self.assertNotIn("What a human has already decided", text)
+        self.assertIn("What a human has already decided", text)
+        self.assertIn("something else", text)
 
     def test_a_reason_cannot_inject_a_tag_into_the_page(self):
         record = one_finding("a.test", "a locked door", code="code-one")
@@ -482,4 +527,5 @@ class TestWritingTheFile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
 
