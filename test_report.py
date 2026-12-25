@@ -1,9 +1,10 @@
 """
 The tests for the customer report.
 
-They check three things above all: that a finding cannot change the
-page it is printed on, that the count is honest rather than flattering,
-and that the platform never claims something it did not go and look at.
+They check four things above all: that a finding cannot change the page
+it is printed on, that the count is honest rather than flattering, that
+the platform never claims something it did not go and look at, and that
+a human decision changes the count instead of being ignored.
 
 The last class holds the contract between hunt.py and report.py, which
 is one small JSON file. If that file ever changes shape, these fail.
@@ -14,6 +15,7 @@ import unittest
 from pathlib import Path
 
 import changes
+import decisions
 import findings
 import hunt
 import notebook
@@ -92,6 +94,14 @@ def a_live_result():
         "states": {},
         "gone": [],
     }
+
+
+def a_store_with(code, decision, reason):
+    """A decision file holding exactly one decision."""
+    store = decisions.DecisionStore(
+        str(Path(tempfile.mkdtemp()) / "decisions.jsonl"))
+    store.decide(code, decision, reason)
+    return store
 
 
 def make_book(findings_list=(), events_list=()):
@@ -312,6 +322,98 @@ class TestTheHonestSentences(unittest.TestCase):
         self.assertIn("the saved notebook, with no new scan", text)
 
 
+class TestHumanDecisions(unittest.TestCase):
+    """
+    A human decision has to change the number, not just get written
+    down somewhere. Otherwise the customer decides something and the
+    platform keeps counting it anyway, which is the nagging problem
+    decisions.jsonl exists to solve.
+    """
+
+    def test_a_written_off_finding_is_not_counted_as_real(self):
+        record = one_finding("a.test", "a locked door", code="code-one")
+        book = make_book([record])
+        store = a_store_with("code-one", decisions.FALSE_POSITIVE,
+                             "one rate limiter, not a door")
+
+        counts = report.honest_counts(book,
+                                      changes.analyse([record], [], [], []),
+                                      store)
+
+        self.assertEqual(counts["real"], 0)
+        self.assertEqual(counts["decided"], 1)
+
+    def test_the_page_prints_the_reason_a_human_gave(self):
+        record = one_finding("a.test", "a locked door", code="code-one")
+        book = make_book([record])
+        store = a_store_with("code-one", decisions.FALSE_POSITIVE,
+                             "one rate limiter, not a door")
+
+        text = report.render(report.notebook_result(book, DOMAIN), book,
+                             store)
+
+        self.assertIn("What a human has already decided", text)
+        self.assertIn("one rate limiter, not a door", text)
+
+    def test_a_written_off_finding_is_not_listed_as_proved(self):
+        record = one_finding("a.test", "a locked door", code="code-one")
+        book = make_book([record])
+        store = a_store_with("code-one", decisions.FALSE_POSITIVE,
+                             "one rate limiter, not a door")
+
+        text = report.render(report.notebook_result(book, DOMAIN), book,
+                             store)
+
+        self.assertNotIn("a locked door</p>", text)
+
+    def test_a_confirmed_finding_is_still_counted_as_real(self):
+        record = one_finding("a.test", "a locked door", code="code-one")
+        book = make_book([record])
+        store = a_store_with("code-one", decisions.CONFIRMED,
+                             "a human looked at it")
+
+        counts = report.honest_counts(book,
+                                      changes.analyse([record], [], [], []),
+                                      store)
+
+        self.assertEqual(counts["real"], 1)
+        self.assertEqual(counts["decided"], 0)
+
+    def test_an_undecided_finding_is_still_counted_as_real(self):
+        record = one_finding("a.test", "a locked door", code="code-one")
+        book = make_book([record])
+
+        counts = report.honest_counts(book,
+                                      changes.analyse([record], [], [], []),
+                                      a_store_with("other", decisions.CONFIRMED,
+                                                   "something else"))
+
+        self.assertEqual(counts["real"], 1)
+        self.assertEqual(counts["decided"], 0)
+
+    def test_no_decisions_means_no_decision_box_on_the_page(self):
+        record = one_finding("a.test", "a locked door", code="code-one")
+        book = make_book([record])
+
+        text = report.render(report.notebook_result(book, DOMAIN), book,
+                             a_store_with("other", decisions.CONFIRMED,
+                                          "something else"))
+
+        self.assertNotIn("What a human has already decided", text)
+
+    def test_a_reason_cannot_inject_a_tag_into_the_page(self):
+        record = one_finding("a.test", "a locked door", code="code-one")
+        book = make_book([record])
+        store = a_store_with("code-one", decisions.FALSE_POSITIVE,
+                             "<script>alert(1)</script>")
+
+        text = report.render(report.notebook_result(book, DOMAIN), book,
+                             store)
+
+        self.assertNotIn("<script>", text)
+        self.assertIn("&lt;script&gt;", text)
+
+
 class TestTheSavedRun(unittest.TestCase):
     """
     The hunt and the report talk to each other through one small file.
@@ -380,3 +482,4 @@ class TestWritingTheFile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
