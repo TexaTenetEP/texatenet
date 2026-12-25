@@ -4,14 +4,15 @@ hunt.py - the execution platform.
 Everything else in this repository is a part. This is the thing that
 puts the parts together and runs them, in order, while the Gate watches.
 
-A hunt does six things, always in this order:
+A hunt does seven things, always in this order:
 
   1. DISCOVER  find which web names really answer
   2. RECORD    write every real find into the Notebook
-  3. RANK      ask the Brain which are worth an attacker's time
-  4. TEST      run the Toolbox against the best of them
-  5. RECORD    write every finding into the Notebook, once each
-  6. REPORT    print a plain-English summary a human can act on
+  3. CONSULT   ask the certificate logs which names have ever existed
+  4. RANK      ask the Brain which are worth an attacker's time
+  5. TEST      run the Toolbox against the best of them
+  6. RECORD    write every finding into the Notebook, once each
+  7. REPORT    print a plain-English summary a human can act on
 
 Every stage checks the kill switch before it starts. Every request goes
 through the Gate, so scope, rate limiting and evidence are automatic.
@@ -34,6 +35,9 @@ printed. "New" and "seen before" are two different words too. And
 "it is gone" is a fourth thing again, which we only say when we went
 back and actually looked.
 
+A name from a certificate log is a LEAD, not a find, and it is never
+written into the Notebook as an asset. It is recorded as what it is.
+
 The Notebook is also only allowed to say something once. A story that
 has already been told is counted, not told again.
 
@@ -48,6 +52,7 @@ import json
 import os
 
 import brain
+import certlog
 import changes
 import findings
 import gate
@@ -151,6 +156,60 @@ def discover(traffic, book, domain):
 
 # ------------------------------------------------------------------- stage 3
 
+def _consult_the_certificate_logs(traffic, book, domain):
+    """
+    Ask the public certificate logs which names have ever been issued.
+
+    A name in a certificate log is a LEAD, not a find. The log says a
+    certificate was once issued for that name. It does not say the name
+    answers today, and it may be long dead. So nothing here becomes an
+    asset and nothing here becomes a finding.
+
+    What came back is written down once, with the count and the names,
+    and a human decides what to do with it.
+
+    A certificate log that is slow, down, or refusing us is recorded as
+    exactly that. It never stops the hunt, and it is never reported as
+    "there are no other hosts".
+    """
+    if traffic.is_killed():
+        book.add_event("certificate_log_skipped", domain=domain,
+                       reason="the kill switch was on")
+        return None
+
+    try:
+        result = certlog.lookup(traffic, domain)
+    except Exception as exc:
+        book.add_event("certificate_log_error", domain=domain,
+                       error="%s: %s" % (type(exc).__name__, exc))
+        return None
+
+    book.add_event("certificate_log_checked",
+                   domain=domain,
+                   outcome=result["outcome"],
+                   names_seen=result["count"],
+                   names=result["names"],
+                   inside=result["inside"],
+                   outside=result["outside"],
+                   problem=result["problem"])
+
+    return result
+
+
+def _last_certificate_log(book):
+    """
+    The most recent thing the certificate logs told us, or None.
+
+    Read back out of the Notebook rather than passed in, so the report
+    and the history can never disagree about what happened.
+    """
+    for event in reversed(book.events()):
+        if event.get("event") == "certificate_log_checked":
+            return event
+
+    return None
+
+
 def targets_from(finds, ranked):
     """
     Turn the Brain's ranking into a list of things to test.
@@ -221,7 +280,7 @@ def _announce_changes(book, change):
     return announced
 
 
-# ------------------------------------------------------------------- stage 4
+# ------------------------------------------------------------------- stage 5
 
 def test_targets(traffic, book, targets, limit=3):
     """
@@ -310,7 +369,7 @@ def test_targets(traffic, book, targets, limit=3):
 
 def run_stages(traffic, book, domain, test_limit=3):
     """
-    The six stages, given a Gate and a Notebook.
+    The seven stages, given a Gate and a Notebook.
 
     Split out from hunt() so it can be tested without any internet.
     """
@@ -322,11 +381,14 @@ def run_stages(traffic, book, domain, test_limit=3):
                        reason="the kill switch was already on")
         return {"domain": domain, "stopped": True, "finds": [],
                 "tally": {}, "ranked": [], "tested": [], "findings": [],
-                "states": {}, "gone": [], "change": None}
+                "states": {}, "gone": [], "change": None,
+                "certificate_log": None}
 
     finds, tally = discover(traffic, book, domain)
     book.add_event("discovery_finished", domain=domain, finds=len(finds),
                    tally=json.dumps(tally, sort_keys=True))
+
+    certificate_log = _consult_the_certificate_logs(traffic, book, domain)
 
     ranked = brain.prioritize(book.hosts(), domain)
     targets = targets_from(finds, ranked)
@@ -347,7 +409,7 @@ def run_stages(traffic, book, domain, test_limit=3):
     return {"domain": domain, "stopped": stopped, "finds": finds,
             "tally": tally, "ranked": ranked, "tested": tested,
             "findings": produced, "states": states, "gone": gone,
-            "change": change}
+            "change": change, "certificate_log": certificate_log}
 
 
 def hunt(domain, scope_path="scope.json", notebook_path="notebook.jsonl",
@@ -361,7 +423,7 @@ def hunt(domain, scope_path="scope.json", notebook_path="notebook.jsonl",
     return run_stages(traffic, book, domain, test_limit=test_limit)
 
 
-# ------------------------------------------------------------------ stage 6
+# ------------------------------------------------------------------ stage 7
 
 def _count_states(states):
     counts = {}
@@ -455,7 +517,27 @@ def build_report(result, book):
             lines.append("        %s" % entry["reason"])
         lines.append("")
 
-    lines.append("STEP 3 - WHAT THE BRAIN RANKED FIRST")
+    consulted = _last_certificate_log(book)
+
+    if consulted:
+        lines.append("STEP 3 - WHAT THE CERTIFICATE LOGS KNOW")
+        lines.append("  outcome            %s" % consulted.get("outcome"))
+        lines.append("  names seen         %s" % consulted.get("names_seen"))
+        lines.append("  inside scope       %s" % len(consulted.get("inside")
+                                                       or []))
+        lines.append("  outside scope      %s" % len(consulted.get("outside")
+                                                       or []))
+
+        if consulted.get("problem"):
+            lines.append("  problem            %s" % consulted["problem"])
+
+        lines.append("")
+        lines.append("  A name in a certificate log is a LEAD, not a find.")
+        lines.append("  It says a certificate was once issued for that name.")
+        lines.append("  It does not say the name answers today.")
+        lines.append("")
+
+    lines.append("STEP 4 - WHAT THE BRAIN RANKED FIRST")
     interesting = [entry for entry in ranked if entry.get("interest", 0) > 0]
     if not interesting:
         lines.append("  nothing stood out yet")
@@ -466,14 +548,14 @@ def build_report(result, book):
             lines.append("      - %s" % reason)
     lines.append("")
 
-    lines.append("STEP 4 - WHAT WE ACTUALLY TESTED")
+    lines.append("STEP 5 - WHAT WE ACTUALLY TESTED")
     if not tested:
         lines.append("  nothing, because the kill switch was on")
     for host in tested:
         lines.append("  %s" % host)
     lines.append("")
 
-    lines.append("STEP 5 - WHAT WE PROVED")
+    lines.append("STEP 6 - WHAT WE PROVED")
     lines.append("  new this run            %d"
                  % counts.get(findings.STATE_NEW, 0))
     lines.append("  seen on an earlier run  %d"
