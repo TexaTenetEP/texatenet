@@ -9,6 +9,24 @@ Every web request TexaTenet makes goes through this. It does four jobs:
 4. Stop everything instantly when the kill switch is thrown.
 
 Nothing else in the system gets to talk to the internet directly.
+
+There are TWO approved lists on purpose.
+
+  approved_hosts / approved_domains
+      the customer's own systems. This is what we were authorised to
+      test, and it is the list that matters.
+
+  approved_intel_hosts / approved_intel_domains
+      public reference services that know things ABOUT the customer:
+      certificate logs, vulnerability feeds, advisory watchers. We are
+      not testing these. We are reading them. They never hold customer
+      data and a request to one changes nothing.
+
+Keeping them apart matters because the two lists mean different things
+to a customer. "We touched your server 400 times" and "we asked a public
+certificate log what certificates your domain has" are not the same
+sentence, and the reason recorded against every request says which one
+happened.
 """
 
 import hashlib
@@ -43,6 +61,18 @@ class Gate:
             str(d).lower().lstrip(".") for d in self.scope.get("approved_domains", [])
         ]
         self.approved_ips = {str(ip) for ip in self.scope.get("approved_ips", [])}
+
+        # The reference services, kept apart from the customer's own
+        # systems. Both lists are empty unless something fills them in,
+        # so a scope file written before this existed still works.
+        self.approved_intel_hosts = {
+            str(h).lower().strip() for h in self.scope.get("approved_intel_hosts", [])
+        }
+        self.approved_intel_domains = [
+            str(d).lower().strip().lstrip(".")
+            for d in self.scope.get("approved_intel_domains", [])
+        ]
+
         self.max_redirects = int(self.scope.get("max_redirects", 5))
 
         requests_per_second = float(self.scope.get("max_requests_per_second", 2))
@@ -68,6 +98,22 @@ class Gate:
 
     # ------------------------------------------------------------- scope checks
 
+    def _matches(self, host, names, domains):
+        """
+        True when a host is named exactly, or is a subdomain of a domain.
+
+        Shared by both lists so the two can never drift into having
+        different rules about what a subdomain means.
+        """
+        if host in names:
+            return True
+
+        for domain in domains:
+            if host == domain or host.endswith("." + domain):
+                return True
+
+        return False
+
     def check(self, url):
         """
         Return (allowed, reason).
@@ -75,9 +121,13 @@ class Gate:
         A URL is allowed if its host is:
           - on the exact approved host list, OR
           - a subdomain of an approved domain, OR
-          - on the approved IP list.
+          - on the approved IP list, OR
+          - on the approved intel host list, OR
+          - a subdomain of an approved intel domain.
 
-        Everything else is blocked.
+        Everything else is blocked. The reason always says WHICH list let
+        it through, because "we touched the customer" and "we read a
+        public reference service" are different facts.
         """
         if self.is_killed():
             return False, "kill switch is on"
@@ -103,6 +153,14 @@ class Gate:
 
         if host in self.approved_ips:
             return True, "approved IP"
+
+        if host in self.approved_intel_hosts:
+            return True, "approved intel host, which is a public reference service"
+
+        for domain in self.approved_intel_domains:
+            if host == domain or host.endswith("." + domain):
+                return True, (f"subdomain of approved intel domain '{domain}', "
+                              "which is a public reference service")
 
         return False, f"'{host}' is not on the approved list"
 
@@ -202,7 +260,6 @@ class Gate:
                 record["response_headers"] = resp_headers
                 record["response_preview"] = raw[:2000].decode("utf-8", "replace")
 
-
                 location = resp_headers.get("location")
                 if status in REDIRECT_CODES and location:
                     current = urllib.parse.urljoin(current, location)
@@ -224,3 +281,4 @@ class Gate:
         with open(path, "a") as f:
             f.write(json.dumps(record) + "\n")
         return record
+
