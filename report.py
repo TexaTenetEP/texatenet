@@ -79,8 +79,8 @@ table.facts td { padding: 3px 0; }
 .sev-info { border-left-color: #8a8d92; }
 .fhead { margin: 12px 0 4px; }
 .sev { text-transform: uppercase; font-size: 12px; letter-spacing: 1px;
-       font-weight: bold; margin-right: 10px; }
-.host { font-family: monospace; font-size: 14px; }
+       font-weight: bold; }
+.host { font-family: monospace; font-size: 14px; margin-left: 10px; }
 .state { color: #4a4d52; font-size: 13px; margin-left: 10px; }
 .what { font-size: 17px; margin: 6px 0; }
 .why { margin: 6px 0; }
@@ -317,7 +317,8 @@ def _finding_block(one, states):
 
     parts = []
     parts.append('<div class="finding %s">' % klass)
-    parts.append('<div class="fhead"><span class="sev">%s</span>'
+    parts.append('<div class="fhead">'
+                 '<span class="sev">%s</span>'
                  '<span class="host">%s</span>'
                  % (escape(severity), escape(one.get("host"))))
 
@@ -566,4 +567,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
