@@ -3,8 +3,9 @@ test_toolbox.py - Tests for the toolbox.
 
 These tests use a fake Gate, so they need no internet and no scope
 file. They prove the toolbox tells the truth about 404s, that it
-respects the kill switch, that it cannot reach out of scope, and that
-no tool can exist without a complete card.
+respects the kill switch, that it cannot reach out of scope, that no
+tool can exist without a complete card, and that a redirect is never
+mistaken for an open door.
 """
 
 import os
@@ -16,14 +17,19 @@ from toolbox import ToolCard, classify
 
 
 class FakeGate(object):
-    """A stand-in for the real Gate. Same shape, no internet."""
+    """A stand-in for the real Gate. Same shape, no internet.
+
+    "lands" maps a path we ask for to a path the server sends us to.
+    It is how a test can fake a redirect.
+    """
 
     def __init__(self, host="target.example", answers=None,
-                 blocked_hosts=(), kill_after=None):
+                 blocked_hosts=(), kill_after=None, lands=None):
         self.host = host
         self.answers = answers or {}
         self.blocked_hosts = set(blocked_hosts)
         self.kill_after = kill_after
+        self.lands = lands or {}
         self.calls = []
         self._killed = False
 
@@ -52,9 +58,13 @@ class FakeGate(object):
         if self.kill_after is not None and len(self.calls) >= self.kill_after:
             self._killed = True
         status, resp_headers, preview = self.answers.get(path, (404, {}, ""))
+        if path in self.lands:
+            final_url = "https://%s%s" % (self.host, self.lands[path])
+        else:
+            final_url = url
         return {
             "requested_url": url,
-            "final_url": url,
+            "final_url": final_url,
             "allowed": allowed,
             "reason": "on the approved list" if allowed else "blocked",
             "status": status if allowed else None,
@@ -149,6 +159,55 @@ class TestTheToolboxCannotCheat(unittest.TestCase):
             "https://elsewhere.example/admin",
         ], 10))
         self.assertEqual(gate.calls, ["https://target.example/admin"])
+
+
+class TestFindingsTellTheTruthAboutRedirects(unittest.TestCase):
+    """A redirect is not an open door, and an empty file is not a finding."""
+
+    def test_a_page_that_redirects_is_not_called_an_open_door(self):
+        gate = FakeGate(answers={"/admin": (200, {}, "login page")},
+                        lands={"/admin": "/login"})
+
+        findings = toolbox.run_tool("well-known-paths", gate,
+                                    {"host": "target.example"})
+
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "low")
+        self.assertNotIn("answered openly", findings[0]["what"])
+        self.assertIn("/login", findings[0]["what"])
+        self.assertEqual(findings[0]["url"], "https://target.example/admin")
+        self.assertEqual(findings[0]["evidence"]["redirected_to"],
+                         "https://target.example/login")
+
+    def test_a_plain_open_door_is_still_called_an_open_door(self):
+        gate = FakeGate(answers={"/admin": (200, {}, "admin")})
+
+        findings = toolbox.run_tool("well-known-paths", gate,
+                                    {"host": "target.example"})
+
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "high")
+        self.assertEqual(findings[0]["evidence"]["redirected_to"], "")
+
+    def test_an_empty_published_file_is_not_a_finding(self):
+        gate = FakeGate(answers={"/robots.txt": (200, {}, "User-agent: *\n"),
+                                 "/sitemap.xml": (200, {}, "")})
+
+        findings = toolbox.run_tool("inventory-files", gate,
+                                    {"host": "target.example"})
+
+        self.assertEqual(findings, [])
+        self.assertEqual(len(gate.calls), 2)
+
+    def test_a_locked_door_is_only_broken_when_it_really_opens(self):
+        gate = FakeGate(answers={"/admin/": (200, {}, "login page")},
+                        lands={"/admin/": "/login"})
+        target = {"host": "target.example",
+                  "locked_urls": ["https://target.example/admin"]}
+
+        findings = toolbox.run_tool("locked-door-bypass", gate, target)
+
+        self.assertEqual(findings, [])
 
 
 class TestToolsAgainstAFakeGate(unittest.TestCase):
@@ -301,3 +360,4 @@ class TestThePlan(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
