@@ -12,6 +12,7 @@ on:
       - "brain.py"
       - "toolbox.py"
       - "hunt.py"
+      - "changes.py"
       - "history.py"
       - "findings.py"
       - ".github/workflows/demo.yml"
