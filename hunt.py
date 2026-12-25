@@ -17,6 +17,17 @@ Every stage checks the kill switch before it starts. Every request goes
 through the Gate, so scope, rate limiting and evidence are automatic.
 Nothing is deleted, because the Notebook is append only.
 
+The scope written on every run carries TWO lists, on purpose.
+
+  approved_domains      the customer's own systems, which is what we
+                        were authorised to test
+  approved_intel_hosts  public reference services that know things
+                        ABOUT the customer, which we only read from
+
+Keeping them apart means the reason recorded against every request says
+which one happened. "We touched the customer" is not "we asked a public
+certificate log".
+
 The report never rounds a fact up. "We never asked" and "we asked and
 got bounced out of scope" are two different sentences, and both are
 printed. "New" and "seen before" are two different words too. And
@@ -40,10 +51,12 @@ import brain
 import changes
 import findings
 import gate
+import intel
 import notebook
 import scanner
 import toolbox
 from findings import FindingLog, fingerprint
+from intel import INTEL_SERVICES, intel_hosts
 
 
 SCOPE_TEMPLATE = {
@@ -51,6 +64,7 @@ SCOPE_TEMPLATE = {
     "approved_hosts": [],
     "approved_domains": [],
     "approved_ips": [],
+    "approved_intel_hosts": [],
     "max_requests_per_second": 10,
     "evidence_dir": "evidence",
     "max_redirects": 5,
@@ -58,7 +72,7 @@ SCOPE_TEMPLATE = {
 
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
 
-# The small file the customer report reads a finished run out of.
+# The file the customer report reads a finished run out of.
 RESULT_NAME = "hunt-result.json"
 
 
@@ -70,12 +84,17 @@ def write_scope(path, domain, approved_hosts=None, requests_per_second=10):
 
     The scope is written down, never guessed. If a host is not in this
     file, the Gate will not contact it, and no tool can talk it into it.
+
+    Both lists are written every time, from the intel module and the
+    arguments, so the file always says exactly what the run was allowed
+    to do and nothing is carried over from last time.
     """
     scope = dict(SCOPE_TEMPLATE)
     scope["approved_domains"] = [str(domain).lower().strip().strip(".")]
     scope["approved_hosts"] = sorted(
         {str(host).lower().strip() for host in (approved_hosts or [])}
     )
+    scope["approved_intel_hosts"] = intel_hosts()
     scope["max_requests_per_second"] = requests_per_second
 
     with open(path, "w") as handle:
