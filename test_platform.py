@@ -1,5 +1,10 @@
 """
 Tests for the Notebook and the first tool.
+
+These also carry two promises that must never break quietly:
+
+  - the scanner and the toolbox use ONE rule about status codes
+  - "we never asked" is never used to mean "we asked and got bounced"
 """
 
 import json
@@ -12,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import gate
 import notebook
 import scanner
+import toolbox
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -58,6 +64,24 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class RedirectHandler(BaseHTTPRequestHandler):
+    """
+    A fake website that sends every request somewhere we never approved.
+
+    This is the case the old report called "out of scope", as if we had
+    never asked. We did ask. We just got bounced.
+    """
+
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header("Location", "https://somewhere.else/away")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def log_message(self, *args):
         pass
@@ -186,7 +210,7 @@ class TestScanner(unittest.TestCase):
 # ------------------------------------------------------- outcome classification
 
 class TestClassification(unittest.TestCase):
-    """BUG 1: a 404 or 400 must NOT be counted as a find."""
+    """A 404 or 400 must NOT be counted as a find. A 401 must be."""
 
     @classmethod
     def setUpClass(cls):
@@ -220,6 +244,10 @@ class TestClassification(unittest.TestCase):
     def test_400_is_not_found(self):
         self.assertEqual(self.outcome_for(400), "not-found")
 
+    def test_a_broken_500_is_answered(self):
+        # Something is there. It is failing. That is not "nothing there".
+        self.assertEqual(self.outcome_for(500), "answered")
+
     def test_out_of_scope_is_blocked(self):
         traffic = _make_gate(approved_domains=["example.com"], approved_ips=[])
         result = scanner.probe(traffic, ["https://evil.com/"])[0]
@@ -239,3 +267,100 @@ class TestClassification(unittest.TestCase):
         answered = [r for r in results if r["answered"]]
 
         self.assertEqual(len(answered), 2)  # the 200 and the 403, not the 404
+
+
+# --------------------------------------------------- asked versus never asked
+
+class TestRedirectHonesty(unittest.TestCase):
+    """
+    "We never asked" and "we asked and got bounced" are different facts.
+
+    The old report printed one number for both, which made the platform
+    look like it had done less than it had.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(("127.0.0.1", 0), RedirectHandler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def base(self):
+        return "http://127.0.0.1:%d/" % self.port
+
+    def test_being_bounced_out_is_not_called_never_asked(self):
+        traffic = _make_gate(approved_ips=["127.0.0.1"])
+
+        result = scanner.probe(traffic, [self.base()])[0]
+
+        self.assertEqual(result["outcome"], "redirected-out")
+        self.assertTrue(result["contacted"])
+        self.assertFalse(result["answered"])
+
+    def test_a_host_the_gate_refused_is_still_called_blocked(self):
+        traffic = _make_gate(approved_ips=["127.0.0.1"])
+
+        result = scanner.probe(traffic, ["https://evil.com/"])[0]
+
+        self.assertEqual(result["outcome"], "blocked")
+        self.assertFalse(result["contacted"])
+
+    def test_the_two_cases_are_never_counted_as_the_same_thing(self):
+        traffic = _make_gate(approved_ips=["127.0.0.1"])
+
+        results = scanner.probe(traffic, [self.base(), "https://evil.com/"])
+        outcomes = sorted(r["outcome"] for r in results)
+
+        self.assertEqual(outcomes, ["blocked", "redirected-out"])
+
+
+# ------------------------------------------------------ one rule, two files
+
+class TestOneRule(unittest.TestCase):
+    """
+    BUG B: the scanner and the toolbox used to disagree about a 500.
+    One called it "nothing there", the other called it "something there".
+
+    This walks every status code from 0 to 599 and fails if they ever
+    drift apart again. It means the bug cannot come back silently.
+    """
+
+    def test_both_files_agree_about_every_status_code(self):
+        for code in range(0, 600):
+            record = {
+                "allowed": True,
+                "error": "",
+                "status": code,
+                "reason": "",
+                "hops": [{"url": "https://example.test/", "allowed": True}],
+            }
+
+            from_scanner = scanner.classify(record)[0]
+            from_toolbox = toolbox.classify(code)
+
+            self.assertEqual(from_scanner, from_toolbox,
+                             "code %d: scanner says %s, toolbox says %s"
+                             % (code, from_scanner, from_toolbox))
+
+    def test_the_rule_never_invents_a_new_word(self):
+        allowed_words = {"answered", "not-found", "error"}
+
+        for code in range(0, 600):
+            record = {
+                "allowed": True,
+                "error": "",
+                "status": code,
+                "reason": "",
+                "hops": [{"url": "https://example.test/", "allowed": True}],
+            }
+            self.assertIn(scanner.classify(record)[0], allowed_words)
+
+
+if __name__ == "__main__":
+    unittest.main()
+ the 200 and the 403, not the 404
