@@ -13,24 +13,38 @@ import changes
 
 # ---------------------------------------------------------------- helpers
 
-def known(code, host, what="something we saw before"):
-    """A finding we recorded on an earlier run."""
+def known(code, host, what=None, status=403, size=None):
+    """
+    A finding we recorded on an earlier run.
+
+    Each one gets its own byte count unless told otherwise, because
+    findings that all saw the same answer are a different case.
+    """
+    if what is None:
+        what = "the address /%s on %s" % (code, host)
+
+    if size is None:
+        size = 100 + len(code)
+
     return {"record_type": "finding", "fingerprint": code,
-            "host": host, "what": what, "tool": "well-known-paths"}
+            "host": host, "what": what, "tool": "well-known-paths",
+            "evidence": {"status": status, "response_bytes": size}}
 
 
-def proved(code, host, status=200, size=100, what="something we proved",
+def proved(code, host, status=200, size=100, what=None,
            tool="well-known-paths"):
     """A finding this run produced, with evidence attached."""
+    if what is None:
+        what = "something we proved about %s" % host
+
     return {"record_type": "finding", "fingerprint": code,
             "host": host, "what": what, "tool": tool,
             "evidence": {"status": status, "response_bytes": size}}
 
 
-def many(prefix, host, count):
+def many(prefix, host, count, **kwargs):
     """A list of made-up findings for one address."""
-    return [known("%s%d" % (prefix, number), host,
-                  "the address /%s%d on %s" % (prefix, number, host))
+    return [known("%s%d" % (prefix, number), host, **kwargs)
             for number in range(count)]
 
 
@@ -40,6 +54,12 @@ def identical(host, count, tool="well-known-paths", status=403, size=277):
                    what="the address /thing%d on %s" % (number, host),
                    tool=tool)
             for number in range(count)]
+
+
+def announced_event(host):
+    """The event we write the first time we tell someone about a host."""
+    return {"record_type": "event", "event": "target_changed_under_us",
+            "host": host}
 
 
 # ------------------------------------------------------------------ tests
@@ -144,6 +164,38 @@ class TestCollapse(unittest.TestCase):
         self.assertEqual(len(kept), 4)
 
 
+class TestSuspectPiles(unittest.TestCase):
+
+    def test_a_pile_of_identical_old_findings_is_a_suspect_pile(self):
+        rows = changes.suspect_piles(identical("a.test", 41))
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["host"], "a.test")
+        self.assertEqual(rows[0]["count"], 41)
+        self.assertEqual(rows[0]["status"], 403)
+        self.assertEqual(rows[0]["bytes"], 277)
+
+    def test_findings_that_each_saw_a_different_answer_are_not_a_pile(self):
+        rows = changes.suspect_piles(many("aaa", "a.test", 12))
+
+        self.assertEqual(rows, [])
+
+    def test_a_host_that_answered_several_ways_is_not_a_pile(self):
+        records = (identical("a.test", 12)
+                   + [proved("extra", "a.test", status=200, size=51)])
+
+        self.assertEqual(changes.suspect_piles(records), [])
+
+    def test_the_biggest_pile_is_listed_first(self):
+        records = (identical("small.test", 11)
+                   + identical("large.test", 30))
+
+        rows = changes.suspect_piles(records)
+
+        self.assertEqual([row["host"] for row in rows],
+                         ["large.test", "small.test"])
+
+
 class TestUnstable(unittest.TestCase):
 
     def test_one_address_losing_most_of_its_history_is_unstable(self):
@@ -165,7 +217,7 @@ class TestUnstable(unittest.TestCase):
 
         self.assertEqual(rows, [])
 
-    def test_losing_a_small_number_is_not_unstable_even_if_it_is_most_of_them(self):
+    def test_losing_a_small_number_is_not_unstable_even_if_most_of_them(self):
         known_before = many("aaa", "a.test", 4)
         missing = many("aaa", "a.test", 3)
 
@@ -190,9 +242,7 @@ class TestUnstable(unittest.TestCase):
 class TestUniform(unittest.TestCase):
 
     def test_an_address_that_answered_everything_the_same_is_flagged(self):
-        produced = identical("a.test", 5)
-
-        rows = changes.uniform_hosts(produced)
+        rows = changes.uniform_hosts(identical("a.test", 5))
 
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["host"], "a.test")
@@ -207,9 +257,7 @@ class TestUniform(unittest.TestCase):
         self.assertEqual(changes.uniform_hosts(produced), [])
 
     def test_too_few_answers_to_judge_is_not_flagged(self):
-        produced = identical("a.test", 4)
-
-        self.assertEqual(changes.uniform_hosts(produced), [])
+        self.assertEqual(changes.uniform_hosts(identical("a.test", 4)), [])
 
     def test_one_address_flagged_and_one_not(self):
         produced = (identical("a.test", 5)
@@ -222,10 +270,8 @@ class TestUniform(unittest.TestCase):
         self.assertEqual([row["host"] for row in rows], ["a.test"])
 
     def test_the_most_answered_address_is_listed_first(self):
-        produced = (identical("a.test", 5)
-                    + identical("b.test", 6))
-
-        rows = changes.uniform_hosts(produced)
+        rows = changes.uniform_hosts(
+            identical("a.test", 5) + identical("b.test", 6))
 
         self.assertEqual([row["host"] for row in rows],
                          ["b.test", "a.test"])
@@ -257,6 +303,18 @@ class TestAlreadyReported(unittest.TestCase):
         self.assertEqual(changes.already_reported_gone([]), set())
 
 
+class TestAnnounced(unittest.TestCase):
+
+    def test_an_address_we_have_already_announced_is_recognised(self):
+        events = [announced_event("a.test"),
+                  {"record_type": "event", "event": "hunt_started"}]
+
+        self.assertEqual(changes.already_announced(events), {"a.test"})
+
+    def test_no_events_means_nothing_has_been_announced(self):
+        self.assertEqual(changes.already_announced([]), set())
+
+
 class TestExplain(unittest.TestCase):
 
     def test_it_says_plainly_that_we_did_not_look(self):
@@ -278,9 +336,7 @@ class TestExplain(unittest.TestCase):
         self.assertNotIn("THESE WERE FOUND BEFORE", words)
 
     def test_it_says_it_cannot_see_behind_a_uniform_address(self):
-        produced = identical("a.test", 5)
-
-        change = changes.analyse([], produced, ["a.test"])
+        change = changes.analyse([], identical("a.test", 5), ["a.test"])
 
         words = changes.explain(change)
 
@@ -295,6 +351,34 @@ class TestExplain(unittest.TestCase):
 
         self.assertIn("THESE WERE FOUND BEFORE", words)
         self.assertIn("the address /aaa0 on a.test", words)
+
+    def test_it_explains_a_pile_instead_of_just_blaming_the_site(self):
+        known_before = identical("a.test", 41)
+        change = changes.analyse(known_before, [], ["a.test"])
+
+        words = changes.explain(change)
+
+        self.assertIn("We think these were never real", words)
+        self.assertIn("HTTP 403 and 277 bytes", words)
+        self.assertIn("rate limiter or a firewall", words)
+
+    def test_it_says_it_does_not_know_when_there_is_no_pile(self):
+        known_before = many("aaa", "a.test", 10)
+        change = changes.analyse(known_before, [], ["a.test"])
+
+        words = changes.explain(change)
+
+        self.assertIn("We do not know why", words)
+
+    def test_it_stops_repeating_itself_for_an_address_it_already_told_us(self):
+        known_before = many("aaa", "a.test", 10)
+        change = changes.analyse(known_before, [], ["a.test"],
+                                 [announced_event("a.test")])
+
+        words = changes.explain(change)
+
+        self.assertIn("WHAT ACTUALLY HAPPENED TO THESE", words)
+        self.assertNotIn("THE TARGET CHANGED UNDER US", words)
 
     def test_an_empty_change_says_nothing_at_all(self):
         self.assertEqual(changes.explain(
