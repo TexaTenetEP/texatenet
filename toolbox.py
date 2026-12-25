@@ -19,7 +19,7 @@ Gate.
 
 from urllib.parse import urlparse
 
-TOOLBOX_VERSION = "0.1.0"
+TOOLBOX_VERSION = "0.2.0"
 
 RISK_SAFE = "safe"
 RISK_LOW = "low"
@@ -34,8 +34,7 @@ NOT_FOUND_STATUSES = (400, 404, 406, 410)
 # ---------------------------------------------------------------------
 # 1. HONEST CLASSIFICATION OF WHAT CAME BACK
 # ---------------------------------------------------------------------
-# This is the fix for BUG 1. One rule, used everywhere, so that a 404
-# is never called a find.
+# One rule, used everywhere, so that a 404 is never called a find.
 
 def classify(status):
     """Put one answer code into one of four honest buckets.
@@ -200,6 +199,35 @@ def _base(target):
     return "%s://%s" % (scheme, _host_of(target))
 
 
+# ---------------------------------------------------------------------
+# 3b. WHERE WE ASKED VERSUS WHERE WE LANDED
+# ---------------------------------------------------------------------
+# A redirect is the difference between "this address is open" and "this
+# address sent us somewhere else". Measuring the wrong one makes the
+# report say things that are not true.
+
+def _requested_url(record):
+    """The address WE asked for. Not wherever it ended up."""
+    return record.get("requested_url") or record.get("final_url") or ""
+
+
+def _redirected_to(record):
+    """Where the request finally landed, or "" if it never moved."""
+    asked = record.get("requested_url") or ""
+    landed = record.get("final_url") or ""
+    if landed and landed != asked:
+        return landed
+    return ""
+
+
+def _landed_path(record):
+    """The path of wherever we ended up, for reading back to a human."""
+    landed = _redirected_to(record)
+    if not landed:
+        return ""
+    return urlparse(landed).path or "/"
+
+
 def _finding(tool_name, host, url, severity, what, why, record, replay,
              human_review=False):
     return {
@@ -216,6 +244,7 @@ def _finding(tool_name, host, url, severity, what, why, record, replay,
             "response_bytes": record.get("response_bytes"),
             "response_headers": record.get("response_headers") or {},
             "preview": (record.get("response_preview") or "")[:600],
+            "redirected_to": _redirected_to(record),
         },
         "replay": replay,
         "needs_human_review": bool(human_review) or severity in ("high", "critical"),
@@ -287,12 +316,17 @@ def _run_inventory_files(gate, target):
     for record in _ask_the_gate(gate, urls, limit=len(urls)):
         if classify(record.get("status")) != "answered":
             continue
-        url = record.get("final_url") or record.get("requested_url")
+        url = _requested_url(record)
         path = urlparse(url).path
         body = record.get("response_preview") or ""
         paths = _paths_mentioned(body)
+
+        # A file that names nothing is not a finding. It is just a file.
+        if not paths:
+            continue
+
         why = reasons.get(path, "the site published a list of its own parts")
-        shown = ", ".join(paths[:12]) if paths else "none of the kind we look for"
+        shown = ", ".join(paths[:12])
         findings.append(_finding(
             "inventory-files", host, url, "info",
             "The site published a file that names %d addresses: %s"
@@ -312,8 +346,8 @@ register(ToolCard(
     writes=False,
     max_requests=2,
     expected_seconds=5,
-    proves=("Whether the site has told strangers where its private parts "
-            "are, and it hands the next tool a list of addresses to try."),
+    proves=("Which addresses the site has told strangers to look at, or "
+            "avoid. A file that names nothing is not reported at all."),
     replay=("Open https://THE_HOST/robots.txt in a browser. Everything "
             "listed there is exactly what this tool read."),
     run=_run_inventory_files,
@@ -388,10 +422,24 @@ def _run_well_known_paths(gate, target):
         status = record.get("status")
         if classify(status) != "answered":
             continue
-        url = record.get("final_url") or record.get("requested_url")
+
+        # Judge the address we ASKED for, never where it sent us.
+        url = _requested_url(record)
         path = urlparse(url).path.rstrip("/") or "/"
-        why = reasons.get(path, "this address answers, and it is one attackers try first")
-        if status in LOCKED_STATUSES:
+        why = reasons.get(path,
+                          "this address answers, and it is one attackers try first")
+        landed = _redirected_to(record)
+
+        if landed:
+            # We asked for one thing and were sent somewhere else, so we
+            # have NOT proved the original address is open. Say so.
+            severity = "low"
+            what = ("We asked for %s and the server sent us to %s with a %s"
+                    % (path, _landed_path(record), status))
+            why = ("this is a different page from the one we asked for, so "
+                   "it is written down for a human to judge rather than "
+                   "claimed as an open door")
+        elif status in LOCKED_STATUSES:
             severity = "info"
             what = "The address %s exists but is locked with a %s" % (path, status)
         elif path in SENSITIVE_PATHS:
@@ -400,6 +448,7 @@ def _run_well_known_paths(gate, target):
         else:
             severity = "medium"
             what = "The address %s answered with a %s" % (path, status)
+
         findings.append(_finding(
             "well-known-paths", host, url, severity, what, why, record,
             "Open %s in a browser." % url,
@@ -418,8 +467,8 @@ register(ToolCard(
     writes=False,
     max_requests=len(WELL_KNOWN_PATHS),
     expected_seconds=30,
-    proves=("Which of the doors attackers try first are actually open, "
-            "locked, or not there at all."),
+    proves=("Which of the doors attackers try first are open, locked, or "
+            "not there. An address that only redirects is never called open."),
     replay=("Open https://THE_HOST/.env in a browser. If it shows text, the "
             "tool was right to report it."),
     run=_run_well_known_paths,
@@ -557,7 +606,12 @@ def _run_locked_door(gate, target):
                 continue
             record = records[0]
             status = record.get("status")
-            if classify(status) == "answered" and status not in LOCKED_STATUSES:
+
+            # A redirect is not a bypass. If the server sent us to a
+            # different page, we have not proved the lock is broken.
+            if (classify(status) == "answered"
+                    and status not in LOCKED_STATUSES
+                    and not _redirected_to(record)):
                 findings.append(_finding(
                     "locked-door-bypass", host, candidate, "high",
                     "The address %s is locked with a %s, but writing it as "
@@ -583,8 +637,8 @@ register(ToolCard(
     writes=False,
     max_requests=30,
     expected_seconds=20,
-    proves=("Whether a locked door is actually locked, or locked in one "
-            "spelling only."),
+    proves=("Whether a locked door is really locked, or locked in one "
+            "spelling only. A redirect is never counted as a broken lock."),
     replay=("Open the locked address in a browser and note the code. Then "
             "open the same address with a slash added at the end."),
     run=_run_locked_door,
@@ -650,3 +704,4 @@ def toolbox_plan():
         for line in bad:
             lines.append("  - " + line)
     return "\n".join(lines)
+
