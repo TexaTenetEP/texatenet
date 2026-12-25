@@ -1,363 +1,260 @@
 """
-hunt.py - the execution platform.
+report.py - one file a customer can open.
 
-Everything else in this repository is a part. This is the thing that
-puts the parts together and runs them, in order, while the Gate watches.
+hunt.py prints a report to a log. A log is for us. A customer wants a
+file they can double-click, read on a phone, and forward to somebody
+else.
 
-A hunt does six things, always in this order:
+This file makes that file. It is one HTML document with the styling
+inside it, so there is nothing else to download and nothing to install.
 
-  1. DISCOVER  find which web names really answer
-  2. RECORD    write every real find into the Notebook
-  3. RANK      ask the Brain which are worth an attacker's time
-  4. TEST      run the Toolbox against the best of them
-  5. RECORD    write every finding into the Notebook, once each
-  6. REPORT    print a plain-English summary a human can act on
+It reads the run that just happened out of hunt-result.json. If that
+file is missing or damaged, it falls back to the Notebook and says so
+on the page, because a report is never allowed to guess.
 
-Every stage checks the kill switch before it starts. Every request goes
-through the Gate, so scope, rate limiting and evidence are automatic.
-Nothing is deleted, because the Notebook is append only.
+Three rules, the same three the rest of the platform follows:
 
-The report never rounds a fact up. "We never asked" and "we asked and
-got bounced out of scope" are two different sentences, and both are
-printed. "New" and "seen before" are two different words too. And
-"it is gone" is a fourth thing again, which we only say when we went
-back and actually looked.
+  1. It never shows one big number. "51 findings" was wrong more often
+     than it was right, because one answer was being counted once for
+     every question we asked. It shows the real count and the set-aside
+     count, separately, every time.
+  2. Every finding carries the instruction to check it yourself. A
+     finding you cannot replay is an opinion.
+  3. It says "did not come back", never "fixed". And it names the ones
+     it never went back to look at.
 
-The Notebook is also only allowed to say something once. A story that
-has already been told is counted, not told again.
-
-The result of a run is also written to hunt-result.json, which is how
-report.py builds the customer's file without running the hunt twice.
-
-Run it by hand with:   python hunt.py
-Or point it somewhere else:  TEXATENET_DOMAIN=example.com python hunt.py
+Run it by hand with:   python report.py
+It writes report.html.
 """
 
+import html
 import json
 import os
+from datetime import datetime, timezone
 
-import brain
 import changes
 import findings
-import gate
 import notebook
-import scanner
-import toolbox
-from findings import FindingLog, fingerprint
 
 
-SCOPE_TEMPLATE = {
-    "engagement": "texatenet hunt",
-    "approved_hosts": [],
-    "approved_domains": [],
-    "approved_ips": [],
-    "max_requests_per_second": 10,
-    "evidence_dir": "evidence",
-    "max_redirects": 5,
-}
+REPORT_NAME = "report.html"
+
+# The file hunt.py writes so the report can read the run it just did.
+RESULT_NAME = "hunt-result.json"
 
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
 
-# The small file the customer report reads a finished run out of.
-RESULT_NAME = "hunt-result.json"
+SEVERITY_CLASS = {
+    "critical": "sev-critical",
+    "high": "sev-high",
+    "medium": "sev-medium",
+    "low": "sev-low",
+    "info": "sev-info",
+}
+
+STYLE = """
+body { font-family: Georgia, "Times New Roman", serif; color: #17181a;
+       background: #ffffff; margin: 0 auto; padding: 24px 18px 72px;
+       max-width: 900px; line-height: 1.5; }
+h1 { font-size: 26px; margin: 0 0 4px; }
+h2 { font-size: 19px; margin: 34px 0 8px;
+     border-bottom: 2px solid #17181a; padding-bottom: 4px; }
+.sub { color: #4a4d52; margin: 0 0 14px; }
+table.facts { border-collapse: collapse; margin: 8px 0 0; width: 100%; }
+table.facts th { text-align: left; width: 34%; vertical-align: top;
+                 padding: 3px 8px 3px 0; color: #4a4d52;
+                 font-weight: normal; }
+table.facts td { padding: 3px 0; }
+.countbox { border: 1px solid #c9ccd1; padding: 4px 14px; margin: 12px 0; }
+.count { padding: 12px 0; border-bottom: 1px solid #e6e8eb; }
+.count:last-child { border-bottom: 0; }
+.big { font-size: 34px; font-weight: bold; display: block; }
+.label { color: #4a4d52; }
+.finding { border: 1px solid #c9ccd1; border-left-width: 6px;
+           padding: 2px 14px 12px; margin: 14px 0; }
+.sev-critical { border-left-color: #8b1a1a; }
+.sev-high { border-left-color: #b8560f; }
+.sev-medium { border-left-color: #8a7413; }
+.sev-low { border-left-color: #4a6b8a; }
+.sev-info { border-left-color: #8a8d92; }
+.fhead { margin: 12px 0 4px; }
+.sev { text-transform: uppercase; font-size: 12px; letter-spacing: 1px;
+       font-weight: bold; margin-right: 10px; }
+.host { font-family: monospace; font-size: 14px; }
+.state { color: #4a4d52; font-size: 13px; margin-left: 10px; }
+.what { font-size: 17px; margin: 6px 0; }
+.why { margin: 6px 0; }
+.review { background: #f3f4f6; padding: 6px 10px; font-size: 14px; }
+.replay { background: #f7f6f1; border: 1px dashed #b3ab90;
+          padding: 6px 10px; margin-top: 10px; font-size: 14px; }
+.replay p { margin: 4px 0 0; font-family: monospace; }
+ul.hosts, ul.plain { margin: 4px 0 0 18px; padding: 0; }
+.none { color: #4a4d52; }
+pre.change { background: #f7f8f9; border: 1px solid #e0e2e6;
+             padding: 12px; overflow-x: auto; font-size: 13px;
+             line-height: 1.35; white-space: pre-wrap; }
+.foot { margin-top: 40px; border-top: 2px solid #17181a;
+        padding-top: 10px; font-size: 14px; color: #33363b; }
+"""
 
 
-# --------------------------------------------------------------------- scope
+# ------------------------------------------------------------------- helpers
 
-def write_scope(path, domain, approved_hosts=None, requests_per_second=10):
+def escape(text):
     """
-    Write the scope file the Gate reads.
+    Make any text safe to put inside the page.
 
-    The scope is written down, never guessed. If a host is not in this
-    file, the Gate will not contact it, and no tool can talk it into it.
+    A finding can contain a slice of the customer's own web page. If we
+    paste that in raw, the website decides what our report looks like.
     """
-    scope = dict(SCOPE_TEMPLATE)
-    scope["approved_domains"] = [str(domain).lower().strip().strip(".")]
-    scope["approved_hosts"] = sorted(
-        {str(host).lower().strip() for host in (approved_hosts or [])}
-    )
-    scope["max_requests_per_second"] = requests_per_second
-
-    with open(path, "w") as handle:
-        json.dump(scope, handle, indent=2)
-
-    return path
+    return html.escape(str(text if text is not None else ""))
 
 
-# ------------------------------------------------------------------- stage 1
+def code_of(record):
+    """The stable code for one finding, stamped or not."""
+    return record.get("fingerprint") or findings.fingerprint(record)
 
-def discover(traffic, book, domain):
+
+def _now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _row(label, value):
+    return "<tr><th>%s</th><td>%s</td></tr>" % (escape(label), escape(value))
+
+
+def _table(rows):
+    if not rows:
+        return ""
+    parts = ['<table class="facts">']
+    for label, value in rows:
+        parts.append(_row(label, value))
+    parts.append("</table>")
+    return "".join(parts)
+
+
+# ------------------------------------------------------- reading the run
+
+def load_result(path=RESULT_NAME):
     """
-    Find which names really answer, and record every real find.
+    Read back the result of the hunt that ran on this machine.
 
-    Returns (finds, tally). The tally counts every outcome, so the
-    report can say honestly how much of the scan was noise, how much
-    was nothing there, and how much was us getting bounced out of
-    scope by a redirect.
+    Returns a dictionary, or None. None is a normal answer: the very
+    first time, or a run that died before finishing, genuinely has no
+    result to read. The caller falls back to the Notebook and says so
+    on the page rather than inventing numbers.
     """
-    results = scanner.probe(traffic, scanner.candidate_urls(domain))
+    if not os.path.exists(path):
+        return None
 
-    tally = {}
-    finds = []
+    try:
+        with open(path) as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        return None
 
-    for result in results:
-        outcome = result["outcome"]
-        tally[outcome] = tally.get(outcome, 0) + 1
+    if not isinstance(saved, dict):
+        return None
 
-        if outcome == "redirected-out":
-            # We did make contact. The host answered and then sent us
-            # somewhere we had not approved. That is worth writing down,
-            # because it is the list of extra domains we may need.
-            book.add_event("redirected_out_of_scope",
-                           host=result["host"],
-                           url=result["url"],
-                           reason=result["reason"])
-            continue
+    saved.setdefault("from_notebook_only", False)
 
-        if not result["answered"]:
-            continue
-
-        finds.append(result)
-        book.add_asset({
-            "host": result["host"],
-            "url": result["url"],
-            "status": result["status"],
-            "title": result["title"],
-            "server": result["server"],
-            "source": "web_discovery",
-        })
-
-    return finds, tally
+    return saved
 
 
-# ------------------------------------------------------------------- stage 3
+# ------------------------------------------------------------------- counts
 
-def targets_from(finds, ranked):
+def honest_counts(book, change):
     """
-    Turn the Brain's ranking into a list of things to test.
+    The counts the customer is allowed to be told.
 
-    Best first. Each target carries its own locked addresses, because a
-    locked door is worth trying six other spellings of.
+    total        every finding line in the Notebook
+    real         the ones that are a separate proved thing
+    set_aside    the ones we worked out were one answer written down
+                 many times, and which are now in one box
+
+    The total is never the headline, because the total is the number
+    that used to be wrong.
     """
-    by_host = {}
-    for result in finds:
-        by_host.setdefault(result["host"], []).append(result)
+    known = list(book.findings() or [])
+    set_aside_codes = set()
 
-    targets = []
-    for entry in ranked:
-        host = entry.get("host")
-        results = by_host.get(host)
-        if not results:
-            continue
+    for pile in (change or {}).get("piles") or []:
+        set_aside_codes.update(pile.get("codes") or set())
 
-        targets.append({
-            "host": host,
-            "interest": entry.get("interest", 0),
-            "why": entry.get("why", []),
-            "locked_urls": [
-                result["url"] for result in results
-                if result.get("status") in toolbox.LOCKED_STATUSES
-            ],
-        })
+    real = []
+    asides = []
 
-    return targets
+    for record in known:
+        if code_of(record) in set_aside_codes:
+            asides.append(record)
+        else:
+            real.append(record)
+
+    by_severity = {}
+    for record in real:
+        key = str(record.get("severity") or "info")
+        by_severity[key] = by_severity.get(key, 0) + 1
+
+    return {
+        "total": len(known),
+        "real": len(real),
+        "set_aside": len(asides),
+        "real_records": real,
+        "by_severity": by_severity,
+    }
 
 
-def _record_blind_spots(book, blind_spots):
+def change_for(book, result):
     """
-    Write down the fact that an address answered everything the same.
+    Work out what changed, or say plainly that we cannot.
+
+    A report built from the Notebook alone holds no run, so there is
+    nothing to compare against. The piles are still worked out, because
+    they change the count the customer reads.
     """
-    for blind_spot in blind_spots:
-        evidence = blind_spot.get("evidence") or {}
+    known = list(book.findings() or [])
 
-        book.add_event("host_answers_everything_the_same",
-                       host=blind_spot.get("host"),
-                       tool=blind_spot.get("tool"),
-                       status=evidence.get("status"),
-                       response_bytes=evidence.get("response_bytes"),
-                       answers_that_were_identical=(
-                           blind_spot.get("answers_that_were_identical")))
+    if result.get("from_notebook_only"):
+        return {
+            "gone": [],
+            "not_retested": [],
+            "set_aside": [],
+            "piles": changes.suspect_piles(known),
+            "unstable": [],
+            "uniform": [],
+            "announced": set(),
+        }
+
+    return changes.analyse(known,
+                           list(result.get("findings") or []),
+                           list(result.get("tested") or []),
+                           book.events())
 
 
-def _announce_changes(book, change):
+def notebook_result(book, domain=""):
     """
-    Record, once, that an address changed under us.
-
-    The first time we see it, we tell the customer. Every night after,
-    we count it quietly instead of telling the same story again.
+    The shape hunt.py hands to the report, built from the Notebook
+    alone. Marked, so the page says where it came from instead of
+    pretending it watched a hunt happen.
     """
-    announced = change.get("announced") or set()
-
-    for row in change.get("unstable") or []:
-        host = row.get("host")
-
-        if not host or host in announced:
-            continue
-
-        book.add_event("target_changed_under_us",
-                       host=host,
-                       known=row.get("known"),
-                       gone=row.get("gone"))
-
-    return announced
+    return {
+        "domain": domain,
+        "stopped": False,
+        "finds": [],
+        "tally": {},
+        "ranked": [],
+        "tested": [],
+        "findings": list(book.findings() or []),
+        "states": {},
+        "gone": [],
+        "from_notebook_only": True,
+    }
 
 
-# ------------------------------------------------------------------- stage 4
-
-def test_targets(traffic, book, targets, limit=3):
+def _bounced(book):
     """
-    Run every card in the Toolbox against the best addresses.
-
-    A tool that breaks is written down and skipped. It does not stop the
-    hunt, because one broken tool is not a reason to stop looking.
-    The kill switch does stop the hunt.
-
-    A pile of identical answers is replaced by one honest finding, so a
-    rate limiter cannot pretend to be forty separate locked doors.
-
-    Every finding gets a fingerprint. A finding we have already written
-    down is NOT written a second time; an event is written instead.
-
-    A story we have already told is not told again.
-
-    Returns (findings, states, gone, tested_hosts, stopped).
-    """
-    produced_findings = []
-    states = {}
-    tested = []
-    stopped = False
-
-    log = FindingLog(book)
-
-    for target in targets[:limit]:
-        tested.append(target["host"])
-
-        for tool_card in toolbox.all_cards():
-            if traffic.is_killed():
-                stopped = True
-                break
-
-            try:
-                produced = toolbox.run_tool(tool_card.name, traffic, target)
-            except Exception as exc:
-                book.add_event(
-                    "tool_error",
-                    tool=tool_card.name,
-                    host=target["host"],
-                    error="%s: %s" % (type(exc).__name__, exc),
-                )
-                continue
-
-            kept, blind_spots = changes.collapse(produced)
-
-            if blind_spots:
-                _record_blind_spots(book, blind_spots)
-                produced = list(kept) + list(blind_spots)
-            else:
-                produced = kept
-
-            for one in produced:
-                one["fingerprint"] = fingerprint(one)
-                state, code = log.record(one)
-                one["state"] = state
-                states[code] = state
-                produced_findings.append(one)
-
-        if stopped:
-            break
-
-    codes_now = set(states)
-    gone = []
-    reported = changes.already_reported_gone(book.events())
-
-    for code in log.went_missing(codes_now):
-        detail = log.describe(code)
-        detail["fingerprint"] = code
-        gone.append(detail)
-
-        if code in reported:
-            continue
-
-        book.add_event("finding_gone",
-                       fingerprint=code,
-                       tool=detail.get("tool"),
-                       host=detail.get("host"),
-                       what=detail.get("what"))
-
-    return produced_findings, states, gone, tested, stopped
-
-
-# ------------------------------------------------------- the whole platform
-
-def run_stages(traffic, book, domain, test_limit=3):
-    """
-    The six stages, given a Gate and a Notebook.
-
-    Split out from hunt() so it can be tested without any internet.
-    """
-    book.add_event("hunt_started", domain=domain,
-                   tools=len(toolbox.all_cards()))
-
-    if traffic.is_killed():
-        book.add_event("hunt_stopped", domain=domain,
-                       reason="the kill switch was already on")
-        return {"domain": domain, "stopped": True, "finds": [],
-                "tally": {}, "ranked": [], "tested": [], "findings": [],
-                "states": {}, "gone": [], "change": None}
-
-    finds, tally = discover(traffic, book, domain)
-    book.add_event("discovery_finished", domain=domain, finds=len(finds),
-                   tally=json.dumps(tally, sort_keys=True))
-
-    ranked = brain.prioritize(book.hosts(), domain)
-    targets = targets_from(finds, ranked)
-
-    produced, states, gone, tested, stopped = test_targets(
-        traffic, book, targets, limit=test_limit)
-
-    # Work out what the platform is allowed to claim, then record the
-    # part of it that the customer has not been told about yet.
-    change = changes.analyse(book.findings(), produced, tested,
-                             book.events())
-
-    _announce_changes(book, change)
-
-    book.add_event("hunt_finished", domain=domain, stopped=stopped,
-                   tested=len(tested), findings=len(produced))
-
-    return {"domain": domain, "stopped": stopped, "finds": finds,
-            "tally": tally, "ranked": ranked, "tested": tested,
-            "findings": produced, "states": states, "gone": gone,
-            "change": change}
-
-
-def hunt(domain, scope_path="scope.json", notebook_path="notebook.jsonl",
-         kill_file="KILLED", requests_per_second=10, test_limit=3):
-    """Write the scope, open the Gate, and run the whole platform."""
-    write_scope(scope_path, domain, requests_per_second=requests_per_second)
-
-    traffic = gate.Gate(scope_path, kill_file=kill_file)
-    book = notebook.Notebook(notebook_path)
-
-    return run_stages(traffic, book, domain, test_limit=test_limit)
-
-
-# ------------------------------------------------------------------ stage 6
-
-def _count_states(states):
-    counts = {}
-    for state in states.values():
-        counts[state] = counts.get(state, 0) + 1
-    return counts
-
-
-def _bounced_once(book):
-    """
-    One entry per address we were bounced out of scope by.
-
-    The Notebook now keeps history, so the same address appears once
-    for every run. Printing it three times would make one fact look
-    like three, so we count instead.
+    One entry per address we were bounced out of scope by, counted
+    rather than printed once per run.
     """
     order = []
     counts = {}
@@ -378,191 +275,295 @@ def _bounced_once(book):
     return [counts[host] for host in order]
 
 
-def build_report(result, book):
-    """A plain-English report. Nothing in it needs a security background."""
-    domain = result["domain"]
-    tally = result["tally"]
-    finds = result["finds"]
-    ranked = result["ranked"]
-    produced = result["findings"]
-    states = result.get("states") or {}
-    tested = result["tested"]
+# ------------------------------------------------------------------ sections
 
-    counts = _count_states(states)
+def _counts_section(counts):
+    parts = []
+    parts.append("<h2>The count, and why it is two numbers</h2>")
+    parts.append("<p>Earlier versions of this platform printed one number. "
+                 "That number was wrong more often than it was right, "
+                 "because a single answer was being counted once for every "
+                 "question we asked. So we print two, and we never round "
+                 "either of them up.</p>")
 
-    change = result.get("change")
+    parts.append('<div class="countbox">')
+    parts.append('<div class="count"><span class="big">%d</span>'
+                 '<span class="label">real findings, each one proved and '
+                 'replayable</span></div>' % counts["real"])
+    parts.append('<div class="count"><span class="big">%d</span>'
+                 '<span class="label">older entries that turned out to be '
+                 'one single answer. They sit in one box and are not '
+                 'counted twice</span></div>' % counts["set_aside"])
+    parts.append("</div>")
 
-    if change is None:
-        change = changes.analyse(book.findings(), produced, tested,
-                                 book.events())
-
-    lines = []
-    lines.append("=" * 68)
-    lines.append("TEXATENET HUNT REPORT")
-    lines.append("=" * 68)
-    lines.append("domain         %s" % domain)
-    lines.append("names tried    %d" % sum(tally.values()))
-    lines.append("")
-
-    lines.append("STEP 1 AND 2 - WHAT ACTUALLY ANSWERED")
-    lines.append("  real finds             %d" % tally.get("answered", 0))
-    lines.append("  nothing there          %d" % tally.get("not-found", 0))
-    lines.append("  sent us out of scope   %d" % tally.get("redirected-out", 0))
-    lines.append("  never asked            %d" % tally.get("blocked", 0))
-    lines.append("  no answer              %d" % tally.get("error", 0))
-    lines.append("")
-
-    for found in finds:
-        detail = []
-        if found["title"]:
-            detail.append("title: %s" % found["title"])
-        if found["server"]:
-            detail.append("server: %s" % found["server"])
-        suffix = ("   " + " | ".join(detail)) if detail else ""
-        lines.append("  FINDS  %-30s HTTP %-4s%s"
-                     % (found["host"], found["status"], suffix))
-    lines.append("")
-
-    bounced = _bounced_once(book)
-
-    if bounced:
-        lines.append("  These answered, then sent us somewhere we had NOT")
-        lines.append("  approved. We did ask. Approving these domains would")
-        lines.append("  let us see where they land:")
-        for entry in bounced:
-            lines.append("    %-30s seen %d time%s"
-                         % (entry["host"], entry["times"],
-                            "" if entry["times"] == 1 else "s"))
-            lines.append("        %s" % entry["reason"])
-        lines.append("")
-
-    lines.append("STEP 3 - WHAT THE BRAIN RANKED FIRST")
-    interesting = [entry for entry in ranked if entry.get("interest", 0) > 0]
-    if not interesting:
-        lines.append("  nothing stood out yet")
-    for entry in interesting[:5]:
-        lines.append("  %-30s interest %d"
-                     % (entry["host"], entry["interest"]))
-        for reason in entry["why"]:
-            lines.append("      - %s" % reason)
-    lines.append("")
-
-    lines.append("STEP 4 - WHAT WE ACTUALLY TESTED")
-    if not tested:
-        lines.append("  nothing, because the kill switch was on")
-    for host in tested:
-        lines.append("  %s" % host)
-    lines.append("")
-
-    lines.append("STEP 5 - WHAT WE PROVED")
-    lines.append("  new this run            %d"
-                 % counts.get(findings.STATE_NEW, 0))
-    lines.append("  seen on an earlier run  %d"
-                 % counts.get(findings.STATE_SEEN_AGAIN, 0))
-    lines.append("  did not come back       %d" % len(change["gone"]))
-    lines.append("  did not re-check        %d" % len(change["not_retested"]))
-    lines.append("")
-
-    if not produced:
-        lines.append("  no findings this run")
-    else:
-        by_severity = {}
-        for one in produced:
-            by_severity[one["severity"]] = \
-                by_severity.get(one["severity"], 0) + 1
+    if counts["by_severity"]:
+        parts.append("<p>By severity, counting each real finding once.</p>")
+        rows = []
         for severity in SEVERITY_ORDER:
-            if severity in by_severity:
-                lines.append("  %-9s %d" % (severity, by_severity[severity]))
-        lines.append("")
+            if severity in counts["by_severity"]:
+                rows.append((severity, counts["by_severity"][severity]))
+        for severity in sorted(counts["by_severity"]):
+            if severity not in SEVERITY_ORDER:
+                rows.append((severity, counts["by_severity"][severity]))
+        parts.append(_table(rows))
 
-        for one in produced:
-            mark = ""
-            if states.get(one.get("fingerprint")) == findings.STATE_SEEN_AGAIN:
-                mark = "   (also seen on an earlier run)"
-            lines.append("  [%s] %s%s" % (one["severity"], one["what"], mark))
-            lines.append("      why      : %s" % one["why_it_matters"])
-            lines.append("      evidence : HTTP %s, %s bytes"
-                         % (one["evidence"].get("status"),
-                            one["evidence"].get("response_bytes")))
-            if one["evidence"].get("redirected_to"):
-                lines.append("      sent to  : %s"
-                             % one["evidence"]["redirected_to"])
-            lines.append("      replay   : %s" % one["replay"])
-    lines.append("")
-
-    explanation = changes.explain(change)
-    if explanation:
-        lines.append(explanation)
-        lines.append("")
-
-    grouped = findings.group_by_root_cause(produced)
-    if grouped:
-        lines.append("WHAT IS ACTUALLY ONE PROBLEM")
-        lines.append("The same flaw on several addresses is one ticket, not")
-        lines.append("several. Sorted by how many addresses it touches.")
-        lines.append("")
-        for group in grouped:
-            lines.append("  %s" % group["what"])
-            lines.append("      tool : %s" % group["tool"])
-            lines.append("      %d address%s"
-                         % (len(group["hosts"]),
-                            "" if len(group["hosts"]) == 1 else "es"))
-            for host in group["hosts"]:
-                lines.append("        %s" % host)
-            lines.append("")
-
-    if result["stopped"]:
-        lines.append("THE HUNT WAS STOPPED BY THE KILL SWITCH")
-        lines.append("")
-
-    lines.append(book.summary())
-    lines.append("")
-    lines.append("Every request above is written to evidence/requests.jsonl.")
-    lines.append("=" * 68)
-
-    return "\n".join(lines)
+    return parts
 
 
-# ------------------------------------------------------- what the report reads
+def _finding_block(one, states):
+    severity = str(one.get("severity") or "info")
+    klass = SEVERITY_CLASS.get(severity, "sev-info")
+    evidence = one.get("evidence") or {}
 
-def save_result(result, path=RESULT_NAME):
+    parts = []
+    parts.append('<div class="finding %s">' % klass)
+    parts.append('<div class="fhead"><span class="sev">%s</span>'
+                 '<span class="host">%s</span>'
+                 % (escape(severity), escape(one.get("host"))))
+
+    if states.get(code_of(one)) == findings.STATE_SEEN_AGAIN:
+        parts.append('<span class="state">also seen on an earlier '
+                     'run</span>')
+
+    parts.append("</div>")
+    parts.append('<p class="what">%s</p>' % escape(one.get("what")))
+    parts.append('<p class="why"><b>Why it matters.</b> %s</p>'
+                 % escape(one.get("why_it_matters")))
+
+    parts.append(_table([
+        ("The answer we got", "HTTP %s" % evidence.get("status")),
+        ("Size of that answer", "%s bytes" % evidence.get("response_bytes")),
+        ("Tool that found it", one.get("tool")),
+    ]))
+
+    if evidence.get("redirected_to"):
+        parts.append('<p class="why"><b>It sent us to.</b> %s</p>'
+                     % escape(evidence.get("redirected_to")))
+
+    if one.get("needs_human_review"):
+        parts.append('<p class="review">A human has to confirm this before '
+                     'we call it a problem. We are not asking you to take '
+                     'our word for it.</p>')
+
+    parts.append('<div class="replay"><b>How to check this yourself</b>'
+                 '<p>%s</p></div>' % escape(one.get("replay")))
+    parts.append("</div>")
+
+    return parts
+
+
+def _findings_section(listed, states):
+    parts = []
+    parts.append("<h2>What we proved</h2>")
+
+    if not listed:
+        parts.append('<p class="none">No proved findings to show. That is '
+                     'an honest answer, not a missing one.</p>')
+        return parts
+
+    ordered = sorted(
+        listed,
+        key=lambda one: (
+            SEVERITY_ORDER.index(str(one.get("severity") or "info"))
+            if str(one.get("severity") or "info") in SEVERITY_ORDER
+            else len(SEVERITY_ORDER),
+            str(one.get("host") or ""),
+        ),
+    )
+
+    for one in ordered:
+        parts.extend(_finding_block(one, states))
+
+    return parts
+
+
+def _group_section(listed):
+    groups = findings.group_by_root_cause(listed)
+
+    if not groups:
+        return []
+
+    parts = []
+    parts.append("<h2>Several addresses, one problem</h2>")
+    parts.append("<p>The same flaw on more than one address is one ticket, "
+                 "not several. Sorted by how many addresses it touches.</p>")
+
+    for group in groups:
+        hosts = list(group.get("hosts") or [])
+        parts.append('<div class="finding sev-info">')
+        parts.append('<p class="what">%s</p>' % escape(group.get("what")))
+        parts.append('<p class="why">Found on %d address%s.</p>'
+                     % (len(hosts), "" if len(hosts) == 1 else "es"))
+        parts.append('<ul class="hosts">%s</ul>'
+                     % "".join("<li>%s</li>" % escape(host)
+                               for host in hosts))
+        parts.append("</div>")
+
+    return parts
+
+
+def _change_section(change):
+    text = changes.explain(change)
+
+    if not text:
+        return []
+
+    parts = []
+    parts.append("<h2>What changed, and what we are not claiming</h2>")
+    parts.append('<pre class="change">%s</pre>' % escape(text))
+    return parts
+
+
+def _coverage_section(result):
+    tally = result.get("tally") or {}
+
+    parts = []
+    parts.append("<h2>What we looked at</h2>")
+
+    if not tally:
+        parts.append('<p class="none">This file was built from the saved '
+                     'notebook, so it carries no fresh scan numbers. Run '
+                     'the hunt to get them.</p>')
+        return parts
+
+    parts.append(_table([
+        ("Names tried", sum(tally.values())),
+        ("Answered for real", tally.get("answered", 0)),
+        ("Nothing there", tally.get("not-found", 0)),
+        ("Sent us out of scope", tally.get("redirected-out", 0)),
+        ("We never asked", tally.get("blocked", 0)),
+        ("No answer", tally.get("error", 0)),
+    ]))
+
+    return parts
+
+
+def _bounced_section(book):
+    bounced = _bounced(book)
+
+    if not bounced:
+        return []
+
+    parts = []
+    parts.append("<h2>Where we were sent somewhere we were not allowed</h2>")
+    parts.append("<p>These answered, then handed us to another domain. We "
+                 "did ask, and we stopped at the door. Approving these "
+                 "domains would let us see where they land.</p>")
+    parts.append('<ul class="plain">')
+
+    for entry in bounced:
+        parts.append("<li>%s &mdash; seen %d time%s. %s</li>"
+                     % (escape(entry["host"]), entry["times"],
+                        "" if entry["times"] == 1 else "s",
+                        escape(entry["reason"])))
+
+    parts.append("</ul>")
+
+    return parts
+
+
+def _foot():
+    parts = []
+    parts.append('<div class="foot">')
+    parts.append("<h2>How to read this</h2>")
+    parts.append('<ul class="plain">')
+    parts.append("<li>Every request we made is written out in full to "
+                 "evidence/requests.jsonl.</li>")
+    parts.append("<li>Nothing on your systems was changed. Every tool we "
+                 "ran only read.</li>")
+    parts.append("<li>If something here looks wrong, the replay line under "
+                 "it tells you how to check it in your own browser.</li>")
+    parts.append("</ul>")
+    parts.append("</div>")
+
+    return parts
+
+
+# --------------------------------------------------------------------- page
+
+def render(result, book):
     """
-    Write the part of a finished run that the customer report needs.
+    Build the whole page as one string.
 
-    report.py builds the file the customer opens. Running the whole
-    hunt a second time to fill it would cost another few hundred
-    requests, so the run hands its result over in a small file instead.
-
-    Only the keys the report actually reads are saved, and every one of
-    them is already plain text or a number, so this can never fail on a
-    set or a date.
+    One document, styling inside it, no outside files, nothing to
+    install. A customer can email it to somebody and it will still open
+    exactly like this.
     """
-    saved = {
-        "domain": str(result.get("domain") or ""),
-        "stopped": bool(result.get("stopped")),
-        "tally": dict(result.get("tally") or {}),
-        "tested": list(result.get("tested") or []),
-        "findings": list(result.get("findings") or []),
-        "states": dict(result.get("states") or {}),
-        "from_notebook_only": False,
-    }
+    result = dict(result or {})
+    live = not result.get("from_notebook_only")
+    domain = str(result.get("domain") or "")
 
-    with open(path, "w") as handle:
-        json.dump(saved, handle)
+    change = change_for(book, result)
+    counts = honest_counts(book, change)
+    states = result.get("states") or {}
+
+    if live:
+        listed = list(result.get("findings") or [])
+    else:
+        listed = counts["real_records"]
+
+    parts = []
+    parts.append("<!doctype html>")
+    parts.append('<html lang="en"><head>')
+    parts.append('<meta charset="utf-8">')
+    parts.append('<meta name="viewport" content="width=device-width, '
+                 'initial-scale=1">')
+    parts.append("<title>TexaTenet hunt report</title>")
+    parts.append("<style>%s</style>" % STYLE)
+    parts.append("</head><body>")
+
+    parts.append('<div class="head">')
+    parts.append("<h1>TexaTenet hunt report</h1>")
+    parts.append('<p class="sub">What we looked at, what we proved, and '
+                 'what we do not know.</p>')
+    parts.append(_table([
+        ("Target", domain or "not recorded"),
+        ("Generated", _now()),
+        ("Built from", "a live run" if live
+                       else "the saved notebook, with no new scan"),
+    ]))
+    parts.append("</div>")
+
+    parts.extend(_counts_section(counts))
+    parts.extend(_findings_section(listed, states))
+    parts.extend(_group_section(listed))
+    parts.extend(_change_section(change))
+    parts.extend(_coverage_section(result))
+    parts.extend(_bounced_section(book))
+
+    if result.get("stopped"):
+        parts.append("<h2>The hunt was stopped</h2>")
+        parts.append("<p>The kill switch was thrown, so the platform stopped "
+                     "mid-run. Everything above is real; everything it did "
+                     "not reach, it did not reach.</p>")
+
+    parts.extend(_foot())
+    parts.append("</body></html>")
+
+    return "".join(parts)
+
+
+def write(path, text):
+    """Write the page. One file, nothing else."""
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
 
     return path
 
 
 def main():
     domain = os.environ.get("TEXATENET_DOMAIN", "github.com")
-    test_limit = int(os.environ.get("TEXATENET_TEST_LIMIT", "3"))
+    path = os.environ.get("TEXATENET_REPORT", REPORT_NAME)
 
-    result = hunt(domain, test_limit=test_limit)
     book = notebook.Notebook("notebook.jsonl")
+    result = load_result() or notebook_result(book, domain)
 
-    save_result(result)
-    print(build_report(result, book))
+    write(path, render(result, book))
+
+    print("wrote %s" % path)
+    print("open it in any browser")
 
 
 if __name__ == "__main__":
     main()
+
