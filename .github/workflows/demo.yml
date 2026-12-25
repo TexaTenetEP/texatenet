@@ -15,6 +15,7 @@ on:
       - "changes.py"
       - "history.py"
       - "findings.py"
+      - "report.py"
       - ".github/workflows/demo.yml"
 
 # contents: read lets the hunt read this repository.
@@ -68,6 +69,14 @@ jobs:
           TEXATENET_TEST_LIMIT: "3"
         run: python hunt.py
 
+      # Build the one file a customer can open. It always runs, even if
+      # the hunt itself failed, because a failed run is still a fact.
+      - name: Build the customer report
+        if: always()
+        env:
+          TEXATENET_DOMAIN: github.com
+        run: python report.py
+
       - name: Save the results so we can download them
         if: always()
         uses: actions/upload-artifact@v4
@@ -77,4 +86,5 @@ jobs:
             notebook.jsonl
             scope.json
             evidence/
+            report.html
           if-no-files-found: warn
