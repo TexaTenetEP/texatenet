@@ -4,6 +4,9 @@ The tests for the customer report.
 They check three things above all: that a finding cannot change the
 page it is printed on, that the count is honest rather than flattering,
 and that the platform never claims something it did not go and look at.
+
+The last class holds the contract between hunt.py and report.py, which
+is one small JSON file. If that file ever changes shape, these fail.
 """
 
 import tempfile
@@ -12,6 +15,7 @@ from pathlib import Path
 
 import changes
 import findings
+import hunt
 import notebook
 import report
 
@@ -72,6 +76,24 @@ def identical(host, count, tool="well-known-paths", status=403, size=277):
     ]
 
 
+def a_live_result():
+    """The shape hunt.save_result writes, and the report reads."""
+    return {
+        "domain": DOMAIN,
+        "stopped": False,
+        "finds": [],
+        "tally": {"answered": 2, "not-found": 3},
+        "ranked": [],
+        "tested": ["api.example.test"],
+        "findings": [
+            one_finding("api.example.test", "a real finding",
+                        code="live-one"),
+        ],
+        "states": {},
+        "gone": [],
+    }
+
+
 def make_book(findings_list=(), events_list=()):
     """A real Notebook in a temporary directory."""
     directory = tempfile.mkdtemp()
@@ -113,6 +135,11 @@ def page_for(record, states=None, tested=None):
         result["states"] = states
 
     return report.render(result, book)
+
+
+def path_in(name):
+    """A path inside its own temporary directory."""
+    return str(Path(tempfile.mkdtemp()) / name)
 
 
 class TestEscaping(unittest.TestCase):
@@ -285,11 +312,59 @@ class TestTheHonestSentences(unittest.TestCase):
         self.assertIn("the saved notebook, with no new scan", text)
 
 
+class TestTheSavedRun(unittest.TestCase):
+    """
+    The hunt and the report talk to each other through one small file.
+    These tests hold that contract, so the two can never quietly drift
+    apart and leave the customer reading a page with no scan numbers.
+    """
+
+    def test_a_saved_run_reads_back_with_its_numbers(self):
+        path = path_in("hunt-result.json")
+
+        hunt.save_result(a_live_result(), path)
+        saved = report.load_result(path)
+
+        self.assertEqual(saved["domain"], DOMAIN)
+        self.assertEqual(saved["tally"], {"answered": 2, "not-found": 3})
+        self.assertEqual(len(saved["findings"]), 1)
+        self.assertFalse(saved["from_notebook_only"])
+
+    def test_a_missing_saved_run_returns_nothing(self):
+        self.assertIsNone(report.load_result(path_in("nothing.json")))
+
+    def test_a_damaged_saved_run_returns_nothing(self):
+        path = path_in("hunt-result.json")
+
+        with open(path, "w") as handle:
+            handle.write("{ this is not json")
+
+        self.assertIsNone(report.load_result(path))
+
+    def test_a_page_built_from_a_saved_run_says_it_was_a_live_run(self):
+        path = path_in("hunt-result.json")
+
+        hunt.save_result(a_live_result(), path)
+        result = report.load_result(path)
+        text = report.render(result, make_book(result["findings"]))
+
+        self.assertIn("a live run", text)
+        self.assertIn("Names tried", text)
+
+    def test_a_page_built_from_a_saved_run_shows_what_it_proved(self):
+        path = path_in("hunt-result.json")
+
+        hunt.save_result(a_live_result(), path)
+        result = report.load_result(path)
+        text = report.render(result, make_book(result["findings"]))
+
+        self.assertIn("a real finding", text)
+
+
 class TestWritingTheFile(unittest.TestCase):
 
     def test_write_creates_a_file_that_reads_back(self):
-        directory = tempfile.mkdtemp()
-        path = str(Path(directory) / "report.html")
+        path = path_in("report.html")
 
         report.write(path, "<p>hello</p>")
 
