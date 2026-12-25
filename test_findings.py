@@ -271,13 +271,22 @@ class TestTheFindingLog(unittest.TestCase):
         book = make_book()
         first_log = findings.FindingLog(book)
 
-        first_code, _ = first_log.record(one_finding(host="a.example.test"))
-        second_code, _ = first_log.record(one_finding(host="b.example.test"))
+        # record() returns the STATE first and the CODE second.
+        _state, first_code = first_log.record(
+            one_finding(host="a.example.test"))
+        _state, second_code = first_log.record(
+            one_finding(host="b.example.test"))
+
+        self.assertNotEqual(first_code, second_code)
+        self.assertEqual(len(book.findings()), 2)
 
         # The next run only finds the one on host b.
         next_book = notebook.Notebook(book.path)
         next_log = findings.FindingLog(next_book)
-        next_log.record(one_finding(host="b.example.test"))
+        state, _code = next_log.record(one_finding(host="b.example.test"))
+
+        self.assertEqual(state, findings.STATE_SEEN_AGAIN)
+        self.assertEqual(len(next_book.findings()), 2)
 
         gone = next_log.went_missing({second_code})
 
@@ -285,6 +294,22 @@ class TestTheFindingLog(unittest.TestCase):
         self.assertEqual(gone[0], first_code)
         self.assertEqual(next_log.describe(gone[0])["host"],
                          "a.example.test")
+
+    def test_everything_coming_back_reports_nothing_gone(self):
+        book = make_book()
+        first_log = findings.FindingLog(book)
+
+        _state, first_code = first_log.record(
+            one_finding(host="a.example.test"))
+        _state, second_code = first_log.record(
+            one_finding(host="b.example.test"))
+
+        next_book = notebook.Notebook(book.path)
+        next_log = findings.FindingLog(next_book)
+        next_log.record(one_finding(host="a.example.test"))
+        next_log.record(one_finding(host="b.example.test"))
+
+        self.assertEqual(next_log.went_missing({first_code, second_code}), [])
 
 
 # ------------------------------------------------------- the whole platform
@@ -338,3 +363,4 @@ class TestTheWholeHuntTwice(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
