@@ -8,17 +8,16 @@ meanings:
 
   gone          we went back and looked, and it really is not there
   not retested  we did not go back and look at all
+  set aside     we worked out it was never as many findings as it looked
   unstable      most of one address vanished at once, so the address
-                changed or started refusing us, and listing forty
-                items would be a wall of bad news that means nothing
+                changed or started refusing us
   uniform       every answer from one address came back identical, so
                 something in front of the site is answering for it and
                 we cannot see behind it
 
 This file also decides when a pile of answers is really one answer,
-when a story has already been told once and should not be told again
-every night, and when a pile of OLD findings was never real in the
-first place.
+and when a story has already been told once and should not be told
+again every night.
 
 It changes nothing and writes nothing. It only decides what the
 platform is allowed to say.
@@ -32,9 +31,14 @@ import findings
 # guess from a handful.
 UNIFORM_MINIMUM = 5
 
-# How many identical answers before we stop treating them as separate
-# findings and record one honest fact instead.
+# How many answers before we stop treating them as separate findings.
 COLLAPSE_MINIMUM = 10
+
+# How far apart two answer sizes may be and still be the same answer.
+# A page that says "you have made too many requests" changes its length
+# by a byte or two every single time, and that does not make it a
+# different answer.
+SAME_ANSWER_SPREAD = 256
 
 # How many findings must vanish from one address before we call the
 # address itself unstable rather than dozens of separate fixes.
@@ -64,15 +68,45 @@ def tool_of(record):
     return str(record.get("tool") or "?")
 
 
+def status_of(record):
+    """The answer code one finding saw, or None if it saw nothing."""
+    evidence = record.get("evidence") or {}
+    return evidence.get("status")
+
+
+def size_of(record):
+    """How many bytes one finding came back with, or None."""
+    evidence = record.get("evidence") or {}
+    return evidence.get("response_bytes")
+
+
+def _size_spread(records):
+    """
+    How far apart the answer sizes in one group are.
+
+    Returns None when there is nothing to compare.
+    """
+    sizes = []
+
+    for record in records:
+        size = size_of(record)
+        if isinstance(size, int) and not isinstance(size, bool):
+            sizes.append(size)
+
+    if not sizes:
+        return None
+
+    return max(sizes) - min(sizes)
+
+
 def _answer_of(record):
     """
     What one finding actually saw: the answer code and its size.
 
-    Two answers that share both are very likely the same answer,
-    whatever question was asked to get it.
+    Used for the live run, where a byte for byte match means the same
+    page came back.
     """
-    evidence = record.get("evidence") or {}
-    return (evidence.get("status"), evidence.get("response_bytes"))
+    return (status_of(record), size_of(record))
 
 
 def split(known, produced, tested_hosts):
@@ -140,8 +174,8 @@ def _blind_spot(host, tool, status, size, count):
             "answers_that_were_identical": count,
         },
         "replay": ("Open several different addresses on https://%s and "
-                   "compare the answers. If they are byte for byte the same, "
-                   "the site is not answering per address." % host),
+                   "compare the answers. If they are nearly the same, the "
+                   "site is not answering per address." % host),
         "needs_human_review": False,
         "answers_that_were_identical": count,
     }
@@ -229,40 +263,61 @@ def collapse(produced, minimum=COLLAPSE_MINIMUM):
     return keep, blind_spots
 
 
-def suspect_piles(records, minimum=COLLAPSE_MINIMUM):
+def suspect_piles(records, minimum=COLLAPSE_MINIMUM,
+                  spread=SAME_ANSWER_SPREAD):
     """
     Find OLD findings that were almost certainly one answer.
 
-    A pile of findings on one address, from one tool, all carrying the
-    same answer code and the same number of bytes, is not a pile. It is
-    one answer, written down once per question we asked.
+    The answer code has to match exactly. The size only has to be
+    CLOSE, because a page that says "you have made too many requests"
+    changes its length by a byte or two every time, and that does not
+    make it a different answer.
 
     This looks at everything we have EVER recorded, so it can explain
-    findings from runs that happened before we knew to look. It is how
-    forty-one rate limiter answers get put back into one box.
+    findings from runs that happened before we knew to look.
 
-    Returns a list of {"host", "tool", "status", "bytes", "count"},
-    biggest first.
+    Returns a list of rows, biggest first. Each row carries the codes
+    of the findings inside it, so the caller can set them aside.
     """
-    groups, order = _group_by_answer(records)
+    by_host_tool = {}
+
+    for record in records or []:
+        by_host_tool.setdefault((host_of(record), tool_of(record)),
+                                []).append(record)
 
     rows = []
 
-    for key in order:
-        members = groups[key]
+    for key, group in by_host_tool.items():
+        codes = set()
+        for record in group:
+            codes.add(code_of(record))
 
-        if len(members) < minimum:
+        if len(codes) < minimum:
             continue
 
-        if _another_answer_exists(groups, key):
+        statuses = set()
+        for record in group:
+            statuses.add(status_of(record))
+
+        if len(statuses) != 1:
             continue
+
+        gap = _size_spread(group)
+
+        if gap is not None and gap > spread:
+            continue
+
+        sizes = [size_of(record) for record in group
+                 if isinstance(size_of(record), int)]
 
         rows.append({
             "host": key[0],
             "tool": key[1],
-            "status": key[2][0],
-            "bytes": key[2][1],
-            "count": len(members),
+            "status": list(statuses)[0],
+            "count": len(codes),
+            "smallest": min(sizes) if sizes else None,
+            "largest": max(sizes) if sizes else None,
+            "codes": codes,
         })
 
     rows.sort(key=lambda row: (-row["count"], row["host"]))
@@ -316,17 +371,18 @@ def uniform_hosts(produced, minimum=UNIFORM_MINIMUM):
     """
     Find addresses that answered every question the same way.
 
-    Forty paths that all come back with the same code and the same
-    number of bytes are not forty separate doors. They are one answer
-    to forty questions, which usually means something in front of the
-    site is answering on the site's behalf, and we cannot see behind it.
+    Forty paths that all come back with the same code and nearly the
+    same number of bytes are not forty separate doors. They are one
+    answer to forty questions, which usually means something in front
+    of the site is answering on the site's behalf.
 
-    Returns a list of {"host", "count", "status", "bytes"}.
+    Returns a list of {"host", "count", "status"}.
     """
     answers = {}
 
     for record in produced or []:
-        answers.setdefault(host_of(record), []).append(_answer_of(record))
+        answers.setdefault(host_of(record), []).append(
+            (status_of(record), size_of(record)))
 
     rows = []
 
@@ -334,12 +390,20 @@ def uniform_hosts(produced, minimum=UNIFORM_MINIMUM):
         if len(given) < minimum:
             continue
 
-        if len(set(given)) != 1:
+        statuses = set(status for status, size in given)
+        if len(statuses) != 1:
             continue
 
-        status, size = given[0]
+        sizes = [size for status, size in given
+                 if isinstance(size, int)]
+
+        if sizes and (max(sizes) - min(sizes)) > SAME_ANSWER_SPREAD:
+            continue
+
         rows.append({"host": host, "count": len(given),
-                     "status": status, "bytes": size})
+                     "status": list(statuses)[0],
+                     "smallest": min(sizes) if sizes else None,
+                     "largest": max(sizes) if sizes else None})
 
     rows.sort(key=lambda row: (-row["count"], row["host"]))
 
@@ -399,19 +463,35 @@ def analyse(known, produced, tested_hosts, events=None):
     This is what the report uses. Splitting it out means the report
     never has to remember the order of the calls, and it means the
     whole judgement can be tested in one place.
-    """
-    buckets = split(known, produced, tested_hosts)
 
-    piles_by_host = {}
-    for pile in suspect_piles(known):
-        piles_by_host[pile["host"]] = pile
+    Findings we have worked out were one answer in disguise are put in
+    a box and left there. They are not compared again, so they stop
+    reappearing every night as things that vanished.
+    """
+    piles = suspect_piles(known)
+
+    asides = set()
+    for pile in piles:
+        asides.update(pile["codes"])
+
+    set_aside = []
+    worth_comparing = []
+
+    for record in known or []:
+        if code_of(record) in asides:
+            set_aside.append(record)
+        else:
+            worth_comparing.append(record)
+
+    buckets = split(worth_comparing, produced, tested_hosts)
 
     return {
         "gone": buckets["gone"],
         "not_retested": buckets["not_retested"],
-        "unstable": unstable_hosts(known, buckets["gone"]),
+        "set_aside": set_aside,
+        "piles": piles,
+        "unstable": unstable_hosts(worth_comparing, buckets["gone"]),
         "uniform": uniform_hosts(produced),
-        "piles_by_host": piles_by_host,
         "announced": already_announced(events),
     }
 
@@ -424,10 +504,13 @@ def explain(change):
     """
     gone = change.get("gone") or []
     not_retested = change.get("not_retested") or []
+    set_aside = change.get("set_aside") or []
+    piles = change.get("piles") or []
     unstable = change.get("unstable") or []
     uniform = change.get("uniform") or []
-    piles_by_host = change.get("piles_by_host") or {}
     announced = change.get("announced") or set()
+
+    piled_hosts = set(pile["host"] for pile in piles)
 
     lines = []
 
@@ -443,36 +526,42 @@ def explain(change):
             lines.append("    %-30s %d" % (host, by_host[host]))
         lines.append("")
 
+    if piles:
+        lines.append("  WE PUT SOME OLD FINDINGS IN ONE BOX")
+        lines.append("  These were never as many findings as they looked like.")
+        for pile in piles:
+            lines.append("    %-30s %d findings, all HTTP %s"
+                         % (pile["host"], pile["count"], pile["status"]))
+            lines.append("        between %s and %s bytes"
+                         % (pile["smallest"], pile["largest"]))
+        lines.append("")
+        lines.append("  One answer, written down once for every question we")
+        lines.append("  asked. Most likely something in front of the site was")
+        lines.append("  answering on the site's behalf, such as a rate limiter")
+        lines.append("  or a firewall. We have stopped comparing them, so they")
+        lines.append("  will not keep reappearing as things that vanished.")
+        lines.append("")
+
     if unstable:
         lines.append("  WHAT ACTUALLY HAPPENED TO THESE")
         for row in unstable:
             lines.append("    %-30s %d of %d did not come back"
                          % (row["host"], row["gone"], row["known"]))
 
-            pile = piles_by_host.get(row["host"])
-
-            if pile is None:
-                lines.append("        We do not know why. The address answered")
-                lines.append("        differently this time, and we have no")
-                lines.append("        better explanation than that.")
+            if row["host"] in piled_hosts:
+                lines.append("        See the box above. These are the same")
+                lines.append("        answer being counted again.")
                 lines.append("")
                 continue
 
-            lines.append("        We think these were never real. %d findings"
-                         % pile["count"])
-            lines.append("        on this address, all from one tool, all came")
-            lines.append("        back with HTTP %s and %s bytes."
-                         % (pile["status"], pile["bytes"]))
-            lines.append("        That is one answer written down once per")
-            lines.append("        question, not %d separate findings."
-                         % pile["count"])
-            lines.append("        Most likely something in front of the site")
-            lines.append("        was answering on the site's behalf, such as")
-            lines.append("        a rate limiter or a firewall.")
+            lines.append("        We do not know why. The address answered")
+            lines.append("        differently this time, and we have no")
+            lines.append("        better explanation than that.")
             lines.append("")
 
         new_ones = [row for row in unstable
-                    if row["host"] not in announced]
+                    if row["host"] not in announced
+                    and row["host"] not in piled_hosts]
 
         if new_ones:
             lines.append("  THE TARGET CHANGED UNDER US")
@@ -489,13 +578,14 @@ def explain(change):
     if uniform:
         lines.append("  WE CANNOT SEE BEHIND THESE ADDRESSES")
         lines.append("  Every answer from these came back with the same code")
-        lines.append("  and the same number of bytes. That is one answer to")
-        lines.append("  many questions, and it usually means something in front")
-        lines.append("  of the site is answering on the site's behalf.")
+        lines.append("  and nearly the same size. That is one answer to many")
+        lines.append("  questions, and it usually means something in front of")
+        lines.append("  the site is answering on the site's behalf.")
         for row in uniform:
-            lines.append("    %-30s %d answers, all HTTP %s, all %s bytes"
-                         % (row["host"], row["count"],
-                            row["status"], row["bytes"]))
+            lines.append("    %-30s %d answers, all HTTP %s, between %s and %s"
+                         " bytes"
+                         % (row["host"], row["count"], row["status"],
+                            row["smallest"], row["largest"]))
         lines.append("")
 
     if gone and not unstable:
@@ -508,6 +598,11 @@ def explain(change):
         if len(gone) > LIST_LIMIT:
             lines.append("    ... and %d more, all still in the notebook"
                          % (len(gone) - LIST_LIMIT))
+        lines.append("")
+
+    if set_aside and not piles:
+        lines.append("  %d OLD FINDINGS ARE IN ONE BOX AND NOT COMPARED"
+                     % len(set_aside))
         lines.append("")
 
     return "\n".join(lines)
