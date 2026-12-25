@@ -160,8 +160,6 @@ def targets_from(finds, ranked):
 def _record_blind_spots(book, blind_spots):
     """
     Write down the fact that an address answered everything the same.
-
-    One event, then the finding itself carries the truth.
     """
     for blind_spot in blind_spots:
         evidence = blind_spot.get("evidence") or {}
@@ -173,6 +171,29 @@ def _record_blind_spots(book, blind_spots):
                        response_bytes=evidence.get("response_bytes"),
                        answers_that_were_identical=(
                            blind_spot.get("answers_that_were_identical")))
+
+
+def _announce_changes(book, change):
+    """
+    Record, once, that an address changed under us.
+
+    The first time we see it, we tell the customer. Every night after,
+    we count it quietly instead of telling the same story again.
+    """
+    announced = change.get("announced") or set()
+
+    for row in change.get("unstable") or []:
+        host = row.get("host")
+
+        if not host or host in announced:
+            continue
+
+        book.add_event("target_changed_under_us",
+                       host=host,
+                       known=row.get("known"),
+                       gone=row.get("gone"))
+
+    return announced
 
 
 # ------------------------------------------------------------------- stage 4
@@ -276,7 +297,7 @@ def run_stages(traffic, book, domain, test_limit=3):
                        reason="the kill switch was already on")
         return {"domain": domain, "stopped": True, "finds": [],
                 "tally": {}, "ranked": [], "tested": [], "findings": [],
-                "states": {}, "gone": []}
+                "states": {}, "gone": [], "change": None}
 
     finds, tally = discover(traffic, book, domain)
     book.add_event("discovery_finished", domain=domain, finds=len(finds),
@@ -288,12 +309,20 @@ def run_stages(traffic, book, domain, test_limit=3):
     produced, states, gone, tested, stopped = test_targets(
         traffic, book, targets, limit=test_limit)
 
+    # Work out what the platform is allowed to claim, then record the
+    # part of it that the customer has not been told about yet.
+    change = changes.analyse(book.findings(), produced, tested,
+                             book.events())
+
+    _announce_changes(book, change)
+
     book.add_event("hunt_finished", domain=domain, stopped=stopped,
                    tested=len(tested), findings=len(produced))
 
     return {"domain": domain, "stopped": stopped, "finds": finds,
             "tally": tally, "ranked": ranked, "tested": tested,
-            "findings": produced, "states": states, "gone": gone}
+            "findings": produced, "states": states, "gone": gone,
+            "change": change}
 
 
 def hunt(domain, scope_path="scope.json", notebook_path="notebook.jsonl",
@@ -355,9 +384,11 @@ def build_report(result, book):
 
     counts = _count_states(states)
 
-    # What the platform is allowed to claim about everything it knew
-    # before. This is the only place that judgement is made.
-    change = changes.analyse(book.findings(), produced, tested)
+    change = result.get("change")
+
+    if change is None:
+        change = changes.analyse(book.findings(), produced, tested,
+                                 book.events())
 
     lines = []
     lines.append("=" * 68)
