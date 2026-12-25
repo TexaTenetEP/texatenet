@@ -17,6 +17,10 @@ Every stage checks the kill switch before it starts. Every request goes
 through the Gate, so scope, rate limiting and evidence are automatic.
 Nothing is deleted, because the Notebook is append only.
 
+The report never rounds a fact up. "We never asked" and "we asked and
+got bounced out of scope" are two different sentences, and both are
+printed.
+
 Run it by hand with:   python hunt.py
 Or point it somewhere else:  TEXATENET_DOMAIN=example.com python hunt.py
 """
@@ -72,8 +76,10 @@ def discover(traffic, book, domain):
     """
     Find which names really answer, and record every real find.
 
-    Returns (finds, tally). The tally counts all four outcomes, so the
-    report can say honestly how much of the scan was noise.
+    Returns (finds, tally). The tally counts every outcome, so the
+    report can say honestly how much of the scan was noise, how much
+    was nothing there, and how much was us getting bounced out of
+    scope by a redirect.
     """
     results = scanner.probe(traffic, scanner.candidate_urls(domain))
 
@@ -83,6 +89,16 @@ def discover(traffic, book, domain):
     for result in results:
         outcome = result["outcome"]
         tally[outcome] = tally.get(outcome, 0) + 1
+
+        if outcome == "redirected-out":
+            # We did make contact. The host answered and then sent us
+            # somewhere we had not approved. That is worth writing down,
+            # because it is the list of extra domains we may need.
+            book.add_event("redirected_out_of_scope",
+                           host=result["host"],
+                           url=result["url"],
+                           reason=result["reason"])
+            continue
 
         if not result["answered"]:
             continue
@@ -244,10 +260,11 @@ def build_report(result, book):
     lines.append("")
 
     lines.append("STEP 1 AND 2 - WHAT ACTUALLY ANSWERED")
-    lines.append("  real finds       %d" % tally.get("answered", 0))
-    lines.append("  nothing there    %d" % tally.get("not-found", 0))
-    lines.append("  out of scope     %d" % tally.get("blocked", 0))
-    lines.append("  no answer        %d" % tally.get("error", 0))
+    lines.append("  real finds             %d" % tally.get("answered", 0))
+    lines.append("  nothing there          %d" % tally.get("not-found", 0))
+    lines.append("  sent us out of scope   %d" % tally.get("redirected-out", 0))
+    lines.append("  never asked            %d" % tally.get("blocked", 0))
+    lines.append("  no answer              %d" % tally.get("error", 0))
     lines.append("")
 
     for found in finds:
@@ -260,6 +277,18 @@ def build_report(result, book):
         lines.append("  FINDS  %-30s HTTP %-4s%s"
                      % (found["host"], found["status"], suffix))
     lines.append("")
+
+    bounced = [event for event in book.events()
+               if event.get("event") == "redirected_out_of_scope"]
+
+    if bounced:
+        lines.append("  These answered, then sent us somewhere we had NOT")
+        lines.append("  approved. We did ask. Approving these domains would")
+        lines.append("  let us see where they land:")
+        for event in bounced:
+            lines.append("    %-30s %s"
+                         % (event.get("host", ""), event.get("reason", "")))
+        lines.append("")
 
     lines.append("STEP 3 - WHAT THE BRAIN RANKED FIRST")
     interesting = [entry for entry in ranked if entry.get("interest", 0) > 0]
@@ -297,6 +326,9 @@ def build_report(result, book):
             lines.append("      evidence : HTTP %s, %s bytes"
                          % (finding["evidence"].get("status"),
                             finding["evidence"].get("response_bytes")))
+            if finding["evidence"].get("redirected_to"):
+                lines.append("      sent to  : %s"
+                             % finding["evidence"]["redirected_to"])
             lines.append("      replay   : %s" % finding["replay"])
     lines.append("")
 
@@ -324,3 +356,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
