@@ -16,8 +16,9 @@ meanings:
                 we cannot see behind it
 
 This file also decides when a pile of answers is really one answer,
-and when a story has already been told once and should not be told
-again every night.
+when a story has already been told once and should not be told again
+every night, and when a pile of OLD findings was never real in the
+first place.
 
 It changes nothing and writes nothing. It only decides what the
 platform is allowed to say.
@@ -31,8 +32,8 @@ import findings
 # guess from a handful.
 UNIFORM_MINIMUM = 5
 
-# How many identical answers from one tool on one address before we
-# throw the pile away and record one honest fact instead.
+# How many identical answers before we stop treating them as separate
+# findings and record one honest fact instead.
 COLLAPSE_MINIMUM = 10
 
 # How many findings must vanish from one address before we call the
@@ -56,6 +57,11 @@ def code_of(record):
 def host_of(record):
     """The address one finding belongs to."""
     return str(record.get("host") or "")
+
+
+def tool_of(record):
+    """The tool that produced one finding."""
+    return str(record.get("tool") or "?")
 
 
 def _answer_of(record):
@@ -141,6 +147,26 @@ def _blind_spot(host, tool, status, size, count):
     }
 
 
+def _group_by_answer(records):
+    """
+    Pile up findings by the answer they saw, keeping the order they
+    arrived in so the output is stable from run to run.
+    """
+    groups = {}
+    order = []
+
+    for record in records or []:
+        key = (host_of(record), tool_of(record), _answer_of(record))
+
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+
+        groups[key].append(record)
+
+    return groups, order
+
+
 def _another_answer_exists(groups, key):
     """
     True when the same tool on the same address gave a DIFFERENT
@@ -180,17 +206,7 @@ def collapse(produced, minimum=COLLAPSE_MINIMUM):
     Returns (kept, blind_spots). blind_spots is a list, and is empty
     when there is nothing to collapse.
     """
-    groups = {}
-    order = []
-
-    for record in produced or []:
-        key = (host_of(record), record.get("tool") or "?", _answer_of(record))
-
-        if key not in groups:
-            groups[key] = []
-            order.append(key)
-
-        groups[key].append(record)
+    groups, order = _group_by_answer(produced)
 
     keep = []
     blind_spots = []
@@ -211,6 +227,47 @@ def collapse(produced, minimum=COLLAPSE_MINIMUM):
             _blind_spot(host, tool, answer[0], answer[1], len(members)))
 
     return keep, blind_spots
+
+
+def suspect_piles(records, minimum=COLLAPSE_MINIMUM):
+    """
+    Find OLD findings that were almost certainly one answer.
+
+    A pile of findings on one address, from one tool, all carrying the
+    same answer code and the same number of bytes, is not a pile. It is
+    one answer, written down once per question we asked.
+
+    This looks at everything we have EVER recorded, so it can explain
+    findings from runs that happened before we knew to look. It is how
+    forty-one rate limiter answers get put back into one box.
+
+    Returns a list of {"host", "tool", "status", "bytes", "count"},
+    biggest first.
+    """
+    groups, order = _group_by_answer(records)
+
+    rows = []
+
+    for key in order:
+        members = groups[key]
+
+        if len(members) < minimum:
+            continue
+
+        if _another_answer_exists(groups, key):
+            continue
+
+        rows.append({
+            "host": key[0],
+            "tool": key[1],
+            "status": key[2][0],
+            "bytes": key[2][1],
+            "count": len(members),
+        })
+
+    rows.sort(key=lambda row: (-row["count"], row["host"]))
+
+    return rows
 
 
 def unstable_hosts(known, gone, minimum=UNSTABLE_MINIMUM,
@@ -289,24 +346,6 @@ def uniform_hosts(produced, minimum=UNIFORM_MINIMUM):
     return rows
 
 
-def analyse(known, produced, tested_hosts):
-    """
-    Everything at once, in one call.
-
-    This is what the report uses. Splitting it out means the report
-    never has to remember the order of the calls, and it means the
-    whole judgement can be tested in one place.
-    """
-    buckets = split(known, produced, tested_hosts)
-
-    return {
-        "gone": buckets["gone"],
-        "not_retested": buckets["not_retested"],
-        "unstable": unstable_hosts(known, buckets["gone"]),
-        "uniform": uniform_hosts(produced),
-    }
-
-
 def already_reported_gone(events):
     """
     The codes we have already told the truth about once.
@@ -331,6 +370,52 @@ def already_reported_gone(events):
     return reported
 
 
+def already_announced(events):
+    """
+    The addresses we have already told the customer about.
+
+    "The site changed under us" is worth saying once. Saying it every
+    night for months is not information, it is noise.
+    """
+    announced = set()
+
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        if event.get("event") != "target_changed_under_us":
+            continue
+
+        host = event.get("host")
+        if host:
+            announced.add(host)
+
+    return announced
+
+
+def analyse(known, produced, tested_hosts, events=None):
+    """
+    Everything at once, in one call.
+
+    This is what the report uses. Splitting it out means the report
+    never has to remember the order of the calls, and it means the
+    whole judgement can be tested in one place.
+    """
+    buckets = split(known, produced, tested_hosts)
+
+    piles_by_host = {}
+    for pile in suspect_piles(known):
+        piles_by_host[pile["host"]] = pile
+
+    return {
+        "gone": buckets["gone"],
+        "not_retested": buckets["not_retested"],
+        "unstable": unstable_hosts(known, buckets["gone"]),
+        "uniform": uniform_hosts(produced),
+        "piles_by_host": piles_by_host,
+        "announced": already_announced(events),
+    }
+
+
 def explain(change):
     """
     Plain English about what changed, for a human with no security
@@ -341,6 +426,8 @@ def explain(change):
     not_retested = change.get("not_retested") or []
     unstable = change.get("unstable") or []
     uniform = change.get("uniform") or []
+    piles_by_host = change.get("piles_by_host") or {}
+    announced = change.get("announced") or set()
 
     lines = []
 
@@ -357,17 +444,47 @@ def explain(change):
         lines.append("")
 
     if unstable:
-        lines.append("  THE TARGET CHANGED UNDER US")
-        lines.append("  Most of what we knew about these addresses vanished in")
-        lines.append("  a single run. When that many go at once, the honest")
-        lines.append("  reading is that the site changed or started refusing")
-        lines.append("  us, not that dozens of problems were fixed overnight.")
-        lines.append("  Listing them one by one would look like a wall of bad")
-        lines.append("  news and mean very little, so we do not.")
+        lines.append("  WHAT ACTUALLY HAPPENED TO THESE")
         for row in unstable:
             lines.append("    %-30s %d of %d did not come back"
                          % (row["host"], row["gone"], row["known"]))
-        lines.append("")
+
+            pile = piles_by_host.get(row["host"])
+
+            if pile is None:
+                lines.append("        We do not know why. The address answered")
+                lines.append("        differently this time, and we have no")
+                lines.append("        better explanation than that.")
+                lines.append("")
+                continue
+
+            lines.append("        We think these were never real. %d findings"
+                         % pile["count"])
+            lines.append("        on this address, all from one tool, all came")
+            lines.append("        back with HTTP %s and %s bytes."
+                         % (pile["status"], pile["bytes"]))
+            lines.append("        That is one answer written down once per")
+            lines.append("        question, not %d separate findings."
+                         % pile["count"])
+            lines.append("        Most likely something in front of the site")
+            lines.append("        was answering on the site's behalf, such as")
+            lines.append("        a rate limiter or a firewall.")
+            lines.append("")
+
+        new_ones = [row for row in unstable
+                    if row["host"] not in announced]
+
+        if new_ones:
+            lines.append("  THE TARGET CHANGED UNDER US")
+            lines.append("  Most of what we knew about these addresses vanished")
+            lines.append("  in a single run. When that many go at once, the")
+            lines.append("  honest reading is that the site changed, or started")
+            lines.append("  refusing us, not that dozens of problems were")
+            lines.append("  fixed overnight.")
+            for row in new_ones:
+                lines.append("    %-30s %d of %d"
+                             % (row["host"], row["gone"], row["known"]))
+            lines.append("")
 
     if uniform:
         lines.append("  WE CANNOT SEE BEHIND THESE ADDRESSES")
