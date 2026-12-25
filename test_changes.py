@@ -17,14 +17,14 @@ def known(code, host, what=None, status=403, size=None):
     """
     A finding we recorded on an earlier run.
 
-    Each one gets a clearly different byte count unless told otherwise,
-    because findings that all saw the same answer are a different case.
+    Findings that all saw the same answer are a different case, so the
+    default here is one plainly ordinary answer.
     """
     if what is None:
         what = "the address /%s on %s" % (code, host)
 
     if size is None:
-        size = 1000 + len(code) * 1000
+        size = 5000
 
     return {"record_type": "finding", "fingerprint": code,
             "host": host, "what": what, "tool": "well-known-paths",
@@ -43,9 +43,23 @@ def proved(code, host, status=200, size=100, what=None,
 
 
 def many(prefix, host, count, **kwargs):
-    """A list of made-up findings for one address, all different."""
-    return [known("%s%d" % (prefix, number), host, **kwargs)
-            for number in range(count)]
+    """
+    A list of made-up findings for one address, all clearly different.
+
+    The size steps by 900 bytes, so these are never mistaken for one
+    answer written down over and over again.
+    """
+    records = []
+
+    for number in range(count):
+        fields = dict(kwargs)
+
+        if "size" not in fields:
+            fields["size"] = 5000 + (number * 900)
+
+        records.append(known("%s%d" % (prefix, number), host, **fields))
+
+    return records
 
 
 def identical(host, count, tool="well-known-paths", status=403, size=277):
@@ -216,6 +230,16 @@ class TestSuspectPiles(unittest.TestCase):
 
         self.assertEqual(rows[0]["codes"],
                          set("c%d" % number for number in range(11)))
+
+    def test_a_genuinely_different_answer_is_not_swept_into_the_pile(self):
+        records = drifting("a.test", 12) + many("bbb", "a.test", 6,
+                                                size=9000)
+
+        rows = changes.suspect_piles(records)
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["count"], 12)
+        self.assertEqual(rows[0]["largest"], 288)
 
 
 class TestSetAside(unittest.TestCase):
