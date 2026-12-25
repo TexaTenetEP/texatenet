@@ -23,6 +23,9 @@ printed. "New" and "seen before" are two different words too. And
 "it is gone" is a fourth thing again, which we only say when we went
 back and actually looked.
 
+The Notebook is also only allowed to say something once. A story that
+has already been told is counted, not told again.
+
 Run it by hand with:   python hunt.py
 Or point it somewhere else:  TEXATENET_DOMAIN=example.com python hunt.py
 """
@@ -154,6 +157,24 @@ def targets_from(finds, ranked):
     return targets
 
 
+def _record_blind_spots(book, blind_spots):
+    """
+    Write down the fact that an address answered everything the same.
+
+    One event, then the finding itself carries the truth.
+    """
+    for blind_spot in blind_spots:
+        evidence = blind_spot.get("evidence") or {}
+
+        book.add_event("host_answers_everything_the_same",
+                       host=blind_spot.get("host"),
+                       tool=blind_spot.get("tool"),
+                       status=evidence.get("status"),
+                       response_bytes=evidence.get("response_bytes"),
+                       answers_that_were_identical=(
+                           blind_spot.get("answers_that_were_identical")))
+
+
 # ------------------------------------------------------------------- stage 4
 
 def test_targets(traffic, book, targets, limit=3):
@@ -164,8 +185,13 @@ def test_targets(traffic, book, targets, limit=3):
     hunt, because one broken tool is not a reason to stop looking.
     The kill switch does stop the hunt.
 
+    A pile of identical answers is replaced by one honest finding, so a
+    rate limiter cannot pretend to be forty separate locked doors.
+
     Every finding gets a fingerprint. A finding we have already written
     down is NOT written a second time; an event is written instead.
+
+    A story we have already told is not told again.
 
     Returns (findings, states, gone, tested_hosts, stopped).
     """
@@ -195,6 +221,14 @@ def test_targets(traffic, book, targets, limit=3):
                 )
                 continue
 
+            kept, blind_spots = changes.collapse(produced)
+
+            if blind_spots:
+                _record_blind_spots(book, blind_spots)
+                produced = list(kept) + list(blind_spots)
+            else:
+                produced = kept
+
             for one in produced:
                 one["fingerprint"] = fingerprint(one)
                 state, code = log.record(one)
@@ -207,11 +241,16 @@ def test_targets(traffic, book, targets, limit=3):
 
     codes_now = set(states)
     gone = []
+    reported = changes.already_reported_gone(book.events())
 
     for code in log.went_missing(codes_now):
         detail = log.describe(code)
         detail["fingerprint"] = code
         gone.append(detail)
+
+        if code in reported:
+            continue
+
         book.add_event("finding_gone",
                        fingerprint=code,
                        tool=detail.get("tool"),
@@ -459,4 +498,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
