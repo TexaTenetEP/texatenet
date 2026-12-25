@@ -58,11 +58,11 @@ def identical(host, count, tool="well-known-paths", status=403, size=277):
     Findings that are one single answer written down many times.
 
     Every one gets its own stamped code on purpose, and this is the part
-    that cost a full red cycle to find out: findings.normalise() turns
-    every digit into <n>, so "path number 1" and "path number 2" make
-    the SAME fingerprint. Without a stamped code the platform would be
-    right to see one finding instead of ten, and the test would be
-    measuring nothing.
+    that cost a red cycle to find out: findings.normalise() turns every
+    digit into <n>, so "path number 1" and "path number 2" make the
+    SAME fingerprint. Without a stamped code the platform would be right
+    to see one finding instead of ten, and the test would measure
+    nothing at all.
     """
     return [
         one_finding(host, "path number %d" % number, severity="info",
@@ -254,14 +254,19 @@ class TestTheHonestSentences(unittest.TestCase):
 
         self.assertIn("WE DID NOT GO BACK AND LOOK AT THESE", text)
 
-    def test_a_pile_is_explained_as_one_answer(self):
+    def test_a_pile_is_explained_as_one_answer_and_leaves_no_real_findings(self):
+        """
+        A notebook holding nothing but one answer written down ten times
+        must report ZERO real findings, and say why.
+        """
         pile = identical("api.example.test", 10)
         book = make_book(pile)
 
         text = report.render(report.notebook_result(book, DOMAIN), book)
 
         self.assertIn("WE PUT SOME OLD FINDINGS IN ONE BOX", text)
-        self.assertNotIn('<span class="big">10</span>', text)
+        self.assertIn('<span class="big">0</span>', text)
+        self.assertNotIn("path number", text)
 
     def test_a_uniform_host_is_said_as_cannot_see_behind_it(self):
         produced = identical("api.example.test", 6)
@@ -300,4 +305,3 @@ class TestWritingTheFile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
