@@ -12,11 +12,13 @@ on:
       - "brain.py"
       - "toolbox.py"
       - "hunt.py"
+      - "history.py"
+      - "findings.py"
       - ".github/workflows/demo.yml"
 
 # contents: read lets the hunt read this repository.
-# actions: read lets the hunt look up an artifact from an earlier run,
-# which is what "bring back last night's history" needs.
+# actions: read lets the hunt look up a saved file from an earlier run,
+# which is what bringing back last night's history needs.
 permissions:
   contents: read
   actions: read
@@ -31,42 +33,33 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Bring back the history from the last hunt, if there is one.
-      # continue-on-error means the first hunt, which has nothing to
-      # bring back yet, still counts as a success.
-      # The files land in a folder we name, so there is no confusion
-      # with the files that belong to the code.
+      # Ask GitHub for the newest saved result file and fold its
+      # Notebook into ours before the hunt starts.
+      # continue-on-error means the first hunt, which has nothing
+      # behind it yet, still counts as a success.
       - name: Bring back last night's history
-        id: bring_back
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: texatenet-results
-          path: previous-run
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python history.py
 
-      # This step prints what is actually on the machine. It reports
-      # facts. We do not guess where the files landed, we ask.
-      - name: Show the files that are here
+      # This step prints what is actually on the machine. Facts, not
+      # guesses. We ask, we do not assume.
+      - name: Show what the history step left behind
         if: always()
         run: |
-          echo "===== WHERE AM I ====="
-          pwd
-          echo ""
-          echo "===== TOP LEVEL OF THE MACHINE ====="
+          echo "===== FILES ON THIS MACHINE ====="
           ls -la
           echo ""
-          echo "===== EVERYTHING, THREE LEVELS DOWN ====="
-          find . -maxdepth 3 -not -path "./.git/*" | sort
-          echo ""
-          echo "===== THE OLD HISTORY FOLDER ====="
-          if [ -d previous-run ]; then
-            echo "the folder previous-run EXISTS"
-            ls -la previous-run
+          echo "===== THE NOTEBOOK ====="
+          if [ -f notebook.jsonl ]; then
+            wc -l notebook.jsonl
+            head -n 2 notebook.jsonl
           else
-            echo "the folder previous-run DOES NOT EXIST"
+            echo "there is no notebook.jsonl yet"
           fi
           echo ""
-          echo "===== END OF LISTING ====="
+          echo "===== END ====="
 
       - name: Run the hunt
         env:
