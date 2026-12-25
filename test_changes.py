@@ -17,14 +17,14 @@ def known(code, host, what=None, status=403, size=None):
     """
     A finding we recorded on an earlier run.
 
-    Each one gets its own byte count unless told otherwise, because
-    findings that all saw the same answer are a different case.
+    Each one gets a clearly different byte count unless told otherwise,
+    because findings that all saw the same answer are a different case.
     """
     if what is None:
         what = "the address /%s on %s" % (code, host)
 
     if size is None:
-        size = 100 + len(code)
+        size = 1000 + len(code) * 1000
 
     return {"record_type": "finding", "fingerprint": code,
             "host": host, "what": what, "tool": "well-known-paths",
@@ -43,7 +43,7 @@ def proved(code, host, status=200, size=100, what=None,
 
 
 def many(prefix, host, count, **kwargs):
-    """A list of made-up findings for one address."""
+    """A list of made-up findings for one address, all different."""
     return [known("%s%d" % (prefix, number), host, **kwargs)
             for number in range(count)]
 
@@ -52,6 +52,17 @@ def identical(host, count, tool="well-known-paths", status=403, size=277):
     """A pile of answers that are all byte for byte the same."""
     return [proved("c%d" % number, host, status=status, size=size,
                    what="the address /thing%d on %s" % (number, host),
+                   tool=tool)
+            for number in range(count)]
+
+
+def drifting(host, count, tool="well-known-paths", status=403, size=277):
+    """
+    Answers that differ by a byte or two, the way a real error page
+    does when it counts something in the message.
+    """
+    return [proved("d%d" % number, host, status=status, size=size + number,
+                   what="the address /drift%d on %s" % (number, host),
                    tool=tool)
             for number in range(count)]
 
@@ -173,7 +184,6 @@ class TestSuspectPiles(unittest.TestCase):
         self.assertEqual(rows[0]["host"], "a.test")
         self.assertEqual(rows[0]["count"], 41)
         self.assertEqual(rows[0]["status"], 403)
-        self.assertEqual(rows[0]["bytes"], 277)
 
     def test_findings_that_each_saw_a_different_answer_are_not_a_pile(self):
         rows = changes.suspect_piles(many("aaa", "a.test", 12))
@@ -187,13 +197,49 @@ class TestSuspectPiles(unittest.TestCase):
         self.assertEqual(changes.suspect_piles(records), [])
 
     def test_the_biggest_pile_is_listed_first(self):
-        records = (identical("small.test", 11)
-                   + identical("large.test", 30))
-
-        rows = changes.suspect_piles(records)
+        rows = changes.suspect_piles(
+            identical("small.test", 11) + identical("large.test", 30))
 
         self.assertEqual([row["host"] for row in rows],
                          ["large.test", "small.test"])
+
+    def test_answers_of_almost_the_same_size_are_still_one_answer(self):
+        rows = changes.suspect_piles(drifting("a.test", 12))
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["count"], 12)
+        self.assertEqual(rows[0]["smallest"], 277)
+        self.assertEqual(rows[0]["largest"], 288)
+
+    def test_a_pile_carries_the_codes_of_the_findings_inside_it(self):
+        rows = changes.suspect_piles(identical("a.test", 11))
+
+        self.assertEqual(rows[0]["codes"],
+                         set("c%d" % number for number in range(11)))
+
+
+class TestSetAside(unittest.TestCase):
+
+    def test_findings_in_a_pile_are_set_aside_and_not_compared(self):
+        change = changes.analyse(drifting("a.test", 12), [], ["a.test"])
+
+        self.assertEqual(len(change["set_aside"]), 12)
+        self.assertEqual(change["gone"], [])
+        self.assertEqual(change["not_retested"], [])
+
+    def test_findings_outside_a_pile_are_still_compared(self):
+        records = drifting("a.test", 12) + many("bbb", "a.test", 4,
+                                                size=9000)
+
+        change = changes.analyse(records, [], ["a.test"])
+
+        self.assertEqual(len(change["set_aside"]), 12)
+        self.assertEqual(len(change["gone"]), 4)
+
+    def test_a_pile_is_not_counted_as_the_target_changing(self):
+        change = changes.analyse(drifting("a.test", 12), [], ["a.test"])
+
+        self.assertEqual(change["unstable"], [])
 
 
 class TestUnstable(unittest.TestCase):
@@ -248,11 +294,16 @@ class TestUniform(unittest.TestCase):
         self.assertEqual(rows[0]["host"], "a.test")
         self.assertEqual(rows[0]["count"], 5)
         self.assertEqual(rows[0]["status"], 403)
-        self.assertEqual(rows[0]["bytes"], 277)
+
+    def test_answers_of_almost_the_same_size_are_still_flagged(self):
+        rows = changes.uniform_hosts(drifting("a.test", 6))
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["count"], 6)
 
     def test_different_answers_are_not_flagged(self):
         produced = identical("a.test", 4) + [
-            proved("extra", "a.test", status=200, size=51)]
+            proved("extra", "a.test", status=200, size=51000)]
 
         self.assertEqual(changes.uniform_hosts(produced), [])
 
@@ -261,8 +312,8 @@ class TestUniform(unittest.TestCase):
 
     def test_one_address_flagged_and_one_not(self):
         produced = (identical("a.test", 5)
-                    + [proved("b%d" % number, "b.test", status=200 + number,
-                              size=100 + number)
+                    + [proved("b%d" % number, "b.test",
+                              status=200, size=50000 + number * 900)
                        for number in range(5)])
 
         rows = changes.uniform_hosts(produced)
@@ -326,8 +377,7 @@ class TestExplain(unittest.TestCase):
         self.assertIn("a.test", words)
 
     def test_it_refuses_to_list_a_wall_of_gone_items(self):
-        known_before = many("aaa", "a.test", 10)
-        change = changes.analyse(known_before, [], ["a.test"])
+        change = changes.analyse(many("aaa", "a.test", 10), [], ["a.test"])
 
         words = changes.explain(change)
 
@@ -341,38 +391,35 @@ class TestExplain(unittest.TestCase):
         words = changes.explain(change)
 
         self.assertIn("WE CANNOT SEE BEHIND THESE ADDRESSES", words)
-        self.assertIn("all HTTP 403, all 277 bytes", words)
+        self.assertIn("all HTTP 403", words)
 
     def test_it_still_lists_a_short_gone_list(self):
-        known_before = many("aaa", "a.test", 3)
-        change = changes.analyse(known_before, [], ["a.test"])
+        change = changes.analyse(many("aaa", "a.test", 3), [], ["a.test"])
 
         words = changes.explain(change)
 
         self.assertIn("THESE WERE FOUND BEFORE", words)
         self.assertIn("the address /aaa0 on a.test", words)
 
-    def test_it_explains_a_pile_instead_of_just_blaming_the_site(self):
-        known_before = identical("a.test", 41)
-        change = changes.analyse(known_before, [], ["a.test"])
+    def test_it_puts_a_pile_in_one_box_instead_of_blaming_the_site(self):
+        change = changes.analyse(drifting("a.test", 41), [], ["a.test"])
 
         words = changes.explain(change)
 
-        self.assertIn("We think these were never real", words)
-        self.assertIn("HTTP 403 and 277 bytes", words)
-        self.assertIn("rate limiter or a firewall", words)
+        self.assertIn("WE PUT SOME OLD FINDINGS IN ONE BOX", words)
+        self.assertIn("41 findings, all HTTP 403", words)
+        self.assertIn("rate limiter", words)
+        self.assertNotIn("THE TARGET CHANGED UNDER US", words)
 
     def test_it_says_it_does_not_know_when_there_is_no_pile(self):
-        known_before = many("aaa", "a.test", 10)
-        change = changes.analyse(known_before, [], ["a.test"])
+        change = changes.analyse(many("aaa", "a.test", 10), [], ["a.test"])
 
         words = changes.explain(change)
 
         self.assertIn("We do not know why", words)
 
     def test_it_stops_repeating_itself_for_an_address_it_already_told_us(self):
-        known_before = many("aaa", "a.test", 10)
-        change = changes.analyse(known_before, [], ["a.test"],
+        change = changes.analyse(many("aaa", "a.test", 10), [], ["a.test"],
                                  [announced_event("a.test")])
 
         words = changes.explain(change)
@@ -383,4 +430,3 @@ class TestExplain(unittest.TestCase):
     def test_an_empty_change_says_nothing_at_all(self):
         self.assertEqual(changes.explain(
             changes.analyse([], [], [])), "")
-
