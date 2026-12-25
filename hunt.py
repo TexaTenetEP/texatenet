@@ -10,7 +10,7 @@ A hunt does six things, always in this order:
   2. RECORD    write every real find into the Notebook
   3. RANK      ask the Brain which are worth an attacker's time
   4. TEST      run the Toolbox against the best of them
-  5. RECORD    write every finding into the Notebook
+  5. RECORD    write every finding into the Notebook, once each
   6. REPORT    print a plain-English summary a human can act on
 
 Every stage checks the kill switch before it starts. Every request goes
@@ -19,7 +19,7 @@ Nothing is deleted, because the Notebook is append only.
 
 The report never rounds a fact up. "We never asked" and "we asked and
 got bounced out of scope" are two different sentences, and both are
-printed.
+printed. "New" and "seen before" are two different words too.
 
 Run it by hand with:   python hunt.py
 Or point it somewhere else:  TEXATENET_DOMAIN=example.com python hunt.py
@@ -29,10 +29,12 @@ import json
 import os
 
 import brain
+import findings
 import gate
 import notebook
 import scanner
 import toolbox
+from findings import FindingLog, fingerprint
 
 
 SCOPE_TEMPLATE = {
@@ -159,11 +161,17 @@ def test_targets(traffic, book, targets, limit=3):
     hunt, because one broken tool is not a reason to stop looking.
     The kill switch does stop the hunt.
 
-    Returns (findings, tested_hosts, stopped).
+    Every finding gets a fingerprint. A finding we have already written
+    down is NOT written a second time; an event is written instead.
+
+    Returns (findings, states, gone, tested_hosts, stopped).
     """
-    findings = []
+    produced_findings = []
+    states = {}
     tested = []
     stopped = False
+
+    log = FindingLog(book)
 
     for target in targets[:limit]:
         tested.append(target["host"])
@@ -184,14 +192,30 @@ def test_targets(traffic, book, targets, limit=3):
                 )
                 continue
 
-            for finding in produced:
-                book.add_finding(finding)
-                findings.append(finding)
+            for one in produced:
+                one["fingerprint"] = fingerprint(one)
+                state, code = log.record(one)
+                one["state"] = state
+                states[code] = state
+                produced_findings.append(one)
 
         if stopped:
             break
 
-    return findings, tested, stopped
+    codes_now = set(states)
+    gone = []
+
+    for code in log.went_missing(codes_now):
+        detail = log.describe(code)
+        detail["fingerprint"] = code
+        gone.append(detail)
+        book.add_event("finding_gone",
+                       fingerprint=code,
+                       tool=detail.get("tool"),
+                       host=detail.get("host"),
+                       what=detail.get("what"))
+
+    return produced_findings, states, gone, tested, stopped
 
 
 # ------------------------------------------------------- the whole platform
@@ -209,7 +233,8 @@ def run_stages(traffic, book, domain, test_limit=3):
         book.add_event("hunt_stopped", domain=domain,
                        reason="the kill switch was already on")
         return {"domain": domain, "stopped": True, "finds": [],
-                "tally": {}, "ranked": [], "tested": [], "findings": []}
+                "tally": {}, "ranked": [], "tested": [], "findings": [],
+                "states": {}, "gone": []}
 
     finds, tally = discover(traffic, book, domain)
     book.add_event("discovery_finished", domain=domain, finds=len(finds),
@@ -218,15 +243,15 @@ def run_stages(traffic, book, domain, test_limit=3):
     ranked = brain.prioritize(book.hosts(), domain)
     targets = targets_from(finds, ranked)
 
-    findings, tested, stopped = test_targets(
+    produced, states, gone, tested, stopped = test_targets(
         traffic, book, targets, limit=test_limit)
 
     book.add_event("hunt_finished", domain=domain, stopped=stopped,
-                   tested=len(tested), findings=len(findings))
+                   tested=len(tested), findings=len(produced))
 
     return {"domain": domain, "stopped": stopped, "finds": finds,
             "tally": tally, "ranked": ranked, "tested": tested,
-            "findings": findings}
+            "findings": produced, "states": states, "gone": gone}
 
 
 def hunt(domain, scope_path="scope.json", notebook_path="notebook.jsonl",
@@ -242,14 +267,25 @@ def hunt(domain, scope_path="scope.json", notebook_path="notebook.jsonl",
 
 # ------------------------------------------------------------------ stage 6
 
+def _count_states(states):
+    counts = {}
+    for state in states.values():
+        counts[state] = counts.get(state, 0) + 1
+    return counts
+
+
 def build_report(result, book):
     """A plain-English report. Nothing in it needs a security background."""
     domain = result["domain"]
     tally = result["tally"]
     finds = result["finds"]
     ranked = result["ranked"]
-    findings = result["findings"]
+    produced = result["findings"]
+    states = result.get("states") or {}
+    gone = result.get("gone") or []
     tested = result["tested"]
+
+    counts = _count_states(states)
 
     lines = []
     lines.append("=" * 68)
@@ -309,28 +345,64 @@ def build_report(result, book):
     lines.append("")
 
     lines.append("STEP 5 - WHAT WE PROVED")
-    if not findings:
-        lines.append("  no findings yet")
+    lines.append("  new this run          %d"
+                 % counts.get(findings.STATE_NEW, 0))
+    lines.append("  seen on an earlier run %d"
+                 % counts.get(findings.STATE_SEEN_AGAIN, 0))
+    lines.append("  did not come back     %d" % len(gone))
+    lines.append("")
+
+    if not produced:
+        lines.append("  no findings this run")
     else:
         by_severity = {}
-        for finding in findings:
-            by_severity[finding["severity"]] = \
-                by_severity.get(finding["severity"], 0) + 1
+        for one in produced:
+            by_severity[one["severity"]] = \
+                by_severity.get(one["severity"], 0) + 1
         for severity in SEVERITY_ORDER:
             if severity in by_severity:
                 lines.append("  %-9s %d" % (severity, by_severity[severity]))
         lines.append("")
-        for finding in findings:
-            lines.append("  [%s] %s" % (finding["severity"], finding["what"]))
-            lines.append("      why      : %s" % finding["why_it_matters"])
+
+        for one in produced:
+            mark = ""
+            if states.get(one.get("fingerprint")) == findings.STATE_SEEN_AGAIN:
+                mark = "   (also seen on an earlier run)"
+            lines.append("  [%s] %s%s" % (one["severity"], one["what"], mark))
+            lines.append("      why      : %s" % one["why_it_matters"])
             lines.append("      evidence : HTTP %s, %s bytes"
-                         % (finding["evidence"].get("status"),
-                            finding["evidence"].get("response_bytes")))
-            if finding["evidence"].get("redirected_to"):
+                         % (one["evidence"].get("status"),
+                            one["evidence"].get("response_bytes")))
+            if one["evidence"].get("redirected_to"):
                 lines.append("      sent to  : %s"
-                             % finding["evidence"]["redirected_to"])
-            lines.append("      replay   : %s" % finding["replay"])
+                             % one["evidence"]["redirected_to"])
+            lines.append("      replay   : %s" % one["replay"])
     lines.append("")
+
+    if gone:
+        lines.append("  THESE WERE FOUND BEFORE AND DID NOT COME BACK")
+        lines.append("  We do not claim they are fixed. We only say they did")
+        lines.append("  not turn up this time, and a human should decide.")
+        for detail in gone:
+            lines.append("    %s on %s"
+                         % (detail.get("what"), detail.get("host")))
+        lines.append("")
+
+    grouped = findings.group_by_root_cause(produced)
+    if grouped:
+        lines.append("WHAT IS ACTUALLY ONE PROBLEM")
+        lines.append("The same flaw on several addresses is one ticket, not")
+        lines.append("several. Sorted by how many addresses it touches.")
+        lines.append("")
+        for group in grouped:
+            lines.append("  %s" % group["what"])
+            lines.append("      tool : %s" % group["tool"])
+            lines.append("      %d address%s"
+                         % (len(group["hosts"]),
+                            "" if len(group["hosts"]) == 1 else "es"))
+            for host in group["hosts"]:
+                lines.append("        %s" % host)
+            lines.append("")
 
     if result["stopped"]:
         lines.append("THE HUNT WAS STOPPED BY THE KILL SWITCH")
@@ -356,4 +428,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
