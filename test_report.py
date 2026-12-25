@@ -57,12 +57,17 @@ def identical(host, count, tool="well-known-paths", status=403, size=277):
     """
     Findings that are one single answer written down many times.
 
-    The answer code matches exactly and the size matches exactly, so
-    both changes.uniform_hosts and changes.suspect_piles see one answer.
+    Every one gets its own stamped code on purpose, and this is the part
+    that cost a full red cycle to find out: findings.normalise() turns
+    every digit into <n>, so "path number 1" and "path number 2" make
+    the SAME fingerprint. Without a stamped code the platform would be
+    right to see one finding instead of ten, and the test would be
+    measuring nothing.
     """
     return [
         one_finding(host, "path number %d" % number, severity="info",
-                    tool=tool, status=status, size=size)
+                    tool=tool, status=status, size=size,
+                    code="pile-%d" % number)
         for number in range(count)
     ]
 
@@ -232,13 +237,14 @@ class TestTheFindingsAreThere(unittest.TestCase):
 
 class TestTheHonestSentences(unittest.TestCase):
 
-    def test_gone_is_not_called_fixed(self):
+    def test_gone_is_said_as_did_not_come_back(self):
         old = one_finding("a.test", "old thing", code="code-one")
         book = make_book([old])
 
         text = report.render(result_for([], ["a.test"]), book)
 
-        self.assertIn("did not come back", text)
+        self.assertIn("DID NOT COME BACK", text)
+        self.assertIn("old thing on a.test", text)
 
     def test_findings_we_never_rechecked_are_named(self):
         old = one_finding("a.test", "old thing", code="code-one")
@@ -255,6 +261,7 @@ class TestTheHonestSentences(unittest.TestCase):
         text = report.render(report.notebook_result(book, DOMAIN), book)
 
         self.assertIn("WE PUT SOME OLD FINDINGS IN ONE BOX", text)
+        self.assertNotIn('<span class="big">10</span>', text)
 
     def test_a_uniform_host_is_said_as_cannot_see_behind_it(self):
         produced = identical("api.example.test", 6)
@@ -293,3 +300,4 @@ class TestWritingTheFile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
