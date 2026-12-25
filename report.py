@@ -12,16 +12,22 @@ It reads the run that just happened out of hunt-result.json. If that
 file is missing or damaged, it falls back to the Notebook and says so
 on the page, because a report is never allowed to guess.
 
-Three rules, the same three the rest of the platform follows:
+It also reads decisions.jsonl, which is where a human's decisions live.
+A finding somebody has written off is not counted as real, and the
+reason they gave is printed next to it rather than hidden.
+
+Four rules, the same four the rest of the platform follows:
 
   1. It never shows one big number. "51 findings" was wrong more often
      than it was right, because one answer was being counted once for
      every question we asked. It shows the real count and the set-aside
-     count, separately, every time.
+     counts, separately, every time.
   2. Every finding carries the instruction to check it yourself. A
      finding you cannot replay is an opinion.
   3. It says "did not come back", never "fixed". And it names the ones
      it never went back to look at.
+  4. A decision a human made is printed with their reason attached, and
+     it stops that finding being counted as real.
 
 Run it by hand with:   python report.py
 It writes report.html.
@@ -33,6 +39,7 @@ import os
 from datetime import datetime, timezone
 
 import changes
+import decisions
 import findings
 import notebook
 
@@ -133,6 +140,16 @@ def _table(rows):
     return "".join(parts)
 
 
+def _open_store(store):
+    """
+    The decisions to use, or a fresh empty one.
+
+    A missing decisions.jsonl is the normal state of affairs, not an
+    error, so there is nothing to catch here.
+    """
+    return store if store is not None else decisions.DecisionStore()
+
+
 # ------------------------------------------------------- reading the run
 
 def load_result(path=RESULT_NAME):
@@ -163,7 +180,7 @@ def load_result(path=RESULT_NAME):
 
 # ------------------------------------------------------------------- counts
 
-def honest_counts(book, change):
+def honest_counts(book, change, store=None):
     """
     The counts the customer is allowed to be told.
 
@@ -171,21 +188,29 @@ def honest_counts(book, change):
     real         the ones that are a separate proved thing
     set_aside    the ones we worked out were one answer written down
                  many times, and which are now in one box
+    decided      the ones a human has written off, with a reason
 
     The total is never the headline, because the total is the number
-    that used to be wrong.
+    that used to be wrong. A finding a human has decided is a false
+    positive is not real either, so it leaves that number too.
     """
     known = list(book.findings() or [])
-    set_aside_codes = set()
+    store = _open_store(store)
 
+    set_aside_codes = set()
     for pile in (change or {}).get("piles") or []:
         set_aside_codes.update(pile.get("codes") or set())
 
     real = []
     asides = []
+    decided = []
 
     for record in known:
-        if code_of(record) in set_aside_codes:
+        code = code_of(record)
+
+        if store.state(code) == decisions.FALSE_POSITIVE:
+            decided.append(record)
+        elif code in set_aside_codes:
             asides.append(record)
         else:
             real.append(record)
@@ -199,7 +224,9 @@ def honest_counts(book, change):
         "total": len(known),
         "real": len(real),
         "set_aside": len(asides),
+        "decided": len(decided),
         "real_records": real,
+        "decided_records": decided,
         "by_severity": by_severity,
     }
 
@@ -275,16 +302,30 @@ def _bounced(book):
     return [counts[host] for host in order]
 
 
+def _what_was(book, code):
+    """
+    The sentence behind one decision code.
+
+    A sixteen character code means nothing to a customer. The finding
+    it belongs to means everything, so we print that instead.
+    """
+    for record in book.findings():
+        if code_of(record) == code:
+            return str(record.get("what") or "")
+
+    return ""
+
+
 # ------------------------------------------------------------------ sections
 
 def _counts_section(counts):
     parts = []
-    parts.append("<h2>The count, and why it is two numbers</h2>")
+    parts.append("<h2>The count, and why it is not one number</h2>")
     parts.append("<p>Earlier versions of this platform printed one number. "
                  "That number was wrong more often than it was right, "
                  "because a single answer was being counted once for every "
-                 "question we asked. So we print two, and we never round "
-                 "either of them up.</p>")
+                 "question we asked. So we print each kind separately, and "
+                 "we never round any of them up.</p>")
 
     parts.append('<div class="countbox">')
     parts.append('<div class="count"><span class="big">%d</span>'
@@ -294,6 +335,13 @@ def _counts_section(counts):
                  '<span class="label">older entries that turned out to be '
                  'one single answer. They sit in one box and are not '
                  'counted twice</span></div>' % counts["set_aside"])
+
+    if counts["decided"]:
+        parts.append('<div class="count"><span class="big">%d</span>'
+                     '<span class="label">findings a human has written off, '
+                     'each with a written reason, listed at the bottom of '
+                     'this page</span></div>' % counts["decided"])
+
     parts.append("</div>")
 
     if counts["by_severity"]:
@@ -415,6 +463,47 @@ def _change_section(change):
     return parts
 
 
+def _decisions_section(store, book):
+    """
+    Print every decision on record, with the reason attached.
+
+    Nothing is hidden and nothing is deleted. A customer who disagrees
+    with one of these can read exactly what we stopped reporting and
+    why, which is the whole point of asking for a reason.
+    """
+    latest = store.latest()
+
+    if not latest:
+        return []
+
+    parts = []
+    parts.append("<h2>What a human has already decided</h2>")
+    parts.append("<p>These are not counted as real findings above, and we "
+                 "are not going to keep raising them. The reason under each "
+                 "one is the customer's own words, not ours.</p>")
+
+    for code in sorted(latest):
+        record = latest[code]
+        what = _what_was(book, code)
+
+        parts.append('<div class="finding sev-info">')
+        parts.append('<p class="what">%s%s</p>'
+                     % (escape(record.get("decision")),
+                        " &mdash; %s" % escape(what) if what else ""))
+
+        parts.append('<p class="why"><b>The reason.</b> %s</p>'
+                     % escape(record.get("reason")))
+
+        rows = [("Decided on", record.get("decided_at"))]
+        if record.get("decided_by"):
+            rows.append(("Decided by", record["decided_by"]))
+        parts.append(_table(rows))
+
+        parts.append("</div>")
+
+    return parts
+
+
 def _coverage_section(result):
     tally = result.get("tally") or {}
 
@@ -482,7 +571,7 @@ def _foot():
 
 # --------------------------------------------------------------------- page
 
-def render(result, book):
+def render(result, book, store=None):
     """
     Build the whole page as one string.
 
@@ -493,15 +582,19 @@ def render(result, book):
     result = dict(result or {})
     live = not result.get("from_notebook_only")
     domain = str(result.get("domain") or "")
+    store = _open_store(store)
 
     change = change_for(book, result)
-    counts = honest_counts(book, change)
+    counts = honest_counts(book, change, store)
     states = result.get("states") or {}
 
     if live:
         listed = list(result.get("findings") or [])
     else:
         listed = counts["real_records"]
+
+    listed = [one for one in listed
+              if store.state(code_of(one)) != decisions.FALSE_POSITIVE]
 
     parts = []
     parts.append("<!doctype html>")
@@ -529,6 +622,7 @@ def render(result, book):
     parts.extend(_findings_section(listed, states))
     parts.extend(_group_section(listed))
     parts.extend(_change_section(change))
+    parts.extend(_decisions_section(store, book))
     parts.extend(_coverage_section(result))
     parts.extend(_bounced_section(book))
 
