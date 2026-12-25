@@ -9,6 +9,17 @@ code so the platform can tell the difference between:
   the same problem again already written down, do not write it twice
   a problem gone         it was there, it is not now
 
+Since decisions.jsonl exists, there is one more case:
+
+  a problem a human has written off
+                         a person looked at it, said it is not a
+                         problem, and wrote down why. We stop raising
+                         it, and we say once that we stopped.
+
+The code is the same in every one of those cases, which is the whole
+point. It never changes, so a decision made tonight still applies to
+the next run, the run after that, and the site after it is upgraded.
+
 Nothing here is deleted. The Notebook is still append only. What
 changes is that we stop adding the same sentence over and over.
 
@@ -19,6 +30,8 @@ easy to search for by hand.
 import hashlib
 import re
 
+import decisions
+
 
 FINGERPRINT_VERSION = "0.1.0"
 
@@ -27,12 +40,19 @@ STATE_NEW = "new"
 STATE_SEEN_AGAIN = "seen again"
 STATE_GONE = "gone"
 
-# Two more states, for a human to set by hand later.
+# These two are set by a human, in decisions.jsonl, never by the
+# platform. STATE_FALSE_POSITIVE is the one that changes behaviour: a
+# written-off finding is skipped and counted. STATE_FIXED is a fact
+# about the site, so the platform still reports it if it comes back.
 STATE_FALSE_POSITIVE = "false positive"
 STATE_FIXED = "fixed"
 
 # How many characters of the code we keep.
 CODE_LENGTH = 16
+
+# The one event we write when we stop raising something, so the reason
+# is in the history next to the finding it is about.
+WRITTEN_OFF_EVENT = "finding_written_off_by_a_human"
 
 
 _URL = re.compile(r"https?://\S+")
@@ -123,24 +143,43 @@ def group_by_root_cause(findings):
 
 class FindingLog(object):
     """
-    Writes findings without writing the same one twice.
+    Writes findings without writing the same one twice, and without
+    raising anything a human has already put to bed.
 
     It is given a Notebook. It reads everything already in that
     Notebook, so it knows what was found before. Then for every new
-    finding it either writes it down as new, or records that we have
-    seen it before.
+    finding it either writes it down as new, records that we have seen
+    it before, or skips it because a human has written it off.
+
+    The decisions come from decisions.jsonl. Passing a store in is for
+    the tests only; in real life it opens the file in the working
+    directory, and a missing file simply means nobody has decided
+    anything yet.
 
     Nothing is ever deleted or overwritten. The Notebook still only
     grows.
     """
 
-    def __init__(self, book):
+    def __init__(self, book, store=None):
         self.book = book
         self._seen = {}
         self._describe = {}
+        self._store = (decisions.DecisionStore() if store is None
+                       else store)
+        self._told_about = set()
 
         for record in book.findings():
             self._remember(record)
+
+        # A story is told once. Reading the Notebook for the events we
+        # have already told is what stops a written-off finding being
+        # announced again on every single run.
+        for event in book.events():
+            if event.get("event") != WRITTEN_OFF_EVENT:
+                continue
+            code = event.get("fingerprint")
+            if code:
+                self._told_about.add(code)
 
     def _remember(self, record):
         code = record.get("fingerprint") or fingerprint(record)
@@ -161,18 +200,73 @@ class FindingLog(object):
         """The tool, host and sentence behind one code."""
         return dict(self._describe.get(code, {}))
 
+    # ------------------------------------------------------- human decisions
+
+    def code_of(self, finding):
+        """The code for one finding, whether or not it is stamped."""
+        return finding.get("fingerprint") or fingerprint(finding)
+
+    def written_off(self, finding):
+        """
+        True only when a human has written a reason next to this exact
+        finding and said it is not a problem.
+
+        A confirmed finding is NOT written off. Neither is a fixed one.
+        Only a written "false positive" stops us, because that is the
+        only decision that means "this is not a finding at all".
+        """
+        return (self._store.state(self.code_of(finding))
+                == decisions.FALSE_POSITIVE)
+
+    def reason_for(self, finding):
+        """The written reason behind one finding, or "" if there is none."""
+        return self._store.reason_for(self.code_of(finding))
+
+    def _tell_about_once(self, code, finding):
+        """
+        Write down that we stopped raising this, with the reason.
+
+        Once. Not every night, because a written-off finding does not
+        un-write itself, and repeating it would fill the Notebook with
+        a fact that stopped being news a long time ago.
+        """
+        if code in self._told_about:
+            return
+
+        self._told_about.add(code)
+
+        self.book.add_event(
+            WRITTEN_OFF_EVENT,
+            fingerprint=code,
+            tool=finding.get("tool"),
+            host=finding.get("host"),
+            what=finding.get("what"),
+            reason=self.reason_for(finding),
+        )
+
+    # ---------------------------------------------------------------- writing
+
     def record(self, finding):
         """
         Write one finding down, once.
 
-        Returns (state, code). The state is "new" if this is the first
-        time we have ever seen it, and "seen again" if it was already
-        in the Notebook.
+        Returns (state, code). The state is one of:
+
+          "new"             first time we have ever seen it
+          "seen again"      already in the Notebook
+          "false positive"  a human has written it off, with a reason
 
         A finding that is seen again is NOT written a second time. An
         event is written instead, so the history still shows it.
+
+        A finding a human has written off is NOT written at all, and is
+        announced once so the customer can see why it disappeared.
         """
         code = fingerprint(finding)
+
+        if self.written_off(finding):
+            self._tell_about_once(code, finding)
+            return STATE_FALSE_POSITIVE, code
 
         if code in self._seen:
             self.book.add_event(
