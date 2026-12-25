@@ -1,0 +1,33 @@
+name: catalog
+
+on:
+  push:
+    paths:
+      - "tools_catalog.py"
+      - ".github/workflows/catalog.yml"
+  workflow_dispatch:
+
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Print the tool catalog
+        run: python tools_catalog.py
+
+      - name: Write the catalog file
+        run: python -c "import tools_catalog; open('TOOLS.md','w',encoding='utf-8').write(tools_catalog.to_markdown())"
+
+      - name: Make the catalog downloadable
+        uses: actions/upload-artifact@v4
+        with:
+          name: tool-catalog
+          path: TOOLS.md
+
