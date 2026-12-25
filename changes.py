@@ -15,9 +15,12 @@ meanings:
                 something in front of the site is answering for it and
                 we cannot see behind it
 
-This file works out which of those we are looking at. It changes
-nothing and writes nothing. It only decides what the report is
-allowed to say.
+This file also decides when a pile of answers is really one answer,
+and when a story has already been told once and should not be told
+again every night.
+
+It changes nothing and writes nothing. It only decides what the
+platform is allowed to say.
 """
 
 import findings
@@ -27,6 +30,10 @@ import findings
 # seeing the address at all. Below this we say nothing rather than
 # guess from a handful.
 UNIFORM_MINIMUM = 5
+
+# How many identical answers from one tool on one address before we
+# throw the pile away and record one honest fact instead.
+COLLAPSE_MINIMUM = 10
 
 # How many findings must vanish from one address before we call the
 # address itself unstable rather than dozens of separate fixes.
@@ -49,6 +56,17 @@ def code_of(record):
 def host_of(record):
     """The address one finding belongs to."""
     return str(record.get("host") or "")
+
+
+def _answer_of(record):
+    """
+    What one finding actually saw: the answer code and its size.
+
+    Two answers that share both are very likely the same answer,
+    whatever question was asked to get it.
+    """
+    evidence = record.get("evidence") or {}
+    return (evidence.get("status"), evidence.get("response_bytes"))
 
 
 def split(known, produced, tested_hosts):
@@ -83,6 +101,116 @@ def split(known, produced, tested_hosts):
             not_retested.append(record)
 
     return {"gone": gone, "not_retested": not_retested}
+
+
+def _blind_spot(host, tool, status, size, count):
+    """
+    The one honest fact that replaces a pile of identical answers.
+
+    It is shaped exactly like every other finding, so the rest of the
+    platform never has to treat it as a special case.
+    """
+    return {
+        "record_type": "finding",
+        "tool": tool,
+        "host": host,
+        "url": "https://" + host,
+        "severity": "info",
+        "what": ("This address gave the same answer to %d questions: "
+                 "HTTP %s, %s bytes, every single time"
+                 % (count, status, size)),
+        "why_it_matters": ("one answer to many questions means something in "
+                           "front of the site is answering on the site's "
+                           "behalf, so we cannot see what is really behind "
+                           "it, and we are not going to claim a separate "
+                           "finding for every question we asked"),
+        "evidence": {
+            "status": status,
+            "response_sha256": "",
+            "response_bytes": size,
+            "response_headers": {},
+            "preview": "",
+            "redirected_to": "",
+            "answers_that_were_identical": count,
+        },
+        "replay": ("Open several different addresses on https://%s and "
+                   "compare the answers. If they are byte for byte the same, "
+                   "the site is not answering per address." % host),
+        "needs_human_review": False,
+        "answers_that_were_identical": count,
+    }
+
+
+def _another_answer_exists(groups, key):
+    """
+    True when the same tool on the same address gave a DIFFERENT
+    answer to some other question.
+
+    If it did, the address really is answering per question, and a
+    shared answer to a handful of them is a real answer, not a wall.
+    """
+    for other in groups:
+        if other[0] != key[0]:
+            continue
+        if other[1] != key[1]:
+            continue
+        if other != key:
+            return True
+
+    return False
+
+
+def collapse(produced, minimum=COLLAPSE_MINIMUM):
+    """
+    Turn a pile of identical answers into one honest finding.
+
+    Forty-one different addresses that all come back with the same code
+    and the same number of bytes are not forty-one separate doors.
+    They are one answer to forty-one questions, which almost always
+    means something in front of the site is answering on its behalf: a
+    rate limiter, a firewall, or a catch-all page.
+
+    Recording forty-one facts about that is forty facts too many, and
+    it drowns the findings that are real.
+
+    Only an address where EVERY answer from one tool is identical gets
+    collapsed. An address that answers some questions one way and
+    others another way is answering per question, so we leave it alone.
+
+    Returns (kept, blind_spots). blind_spots is a list, and is empty
+    when there is nothing to collapse.
+    """
+    groups = {}
+    order = []
+
+    for record in produced or []:
+        key = (host_of(record), record.get("tool") or "?", _answer_of(record))
+
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+
+        groups[key].append(record)
+
+    keep = []
+    blind_spots = []
+
+    for key in order:
+        members = groups[key]
+
+        if len(members) < minimum:
+            keep.extend(members)
+            continue
+
+        if _another_answer_exists(groups, key):
+            keep.extend(members)
+            continue
+
+        host, tool, answer = key
+        blind_spots.append(
+            _blind_spot(host, tool, answer[0], answer[1], len(members)))
+
+    return keep, blind_spots
 
 
 def unstable_hosts(known, gone, minimum=UNSTABLE_MINIMUM,
@@ -141,9 +269,7 @@ def uniform_hosts(produced, minimum=UNIFORM_MINIMUM):
     answers = {}
 
     for record in produced or []:
-        evidence = record.get("evidence") or {}
-        answers.setdefault(host_of(record), []).append(
-            (evidence.get("status"), evidence.get("response_bytes")))
+        answers.setdefault(host_of(record), []).append(_answer_of(record))
 
     rows = []
 
@@ -179,6 +305,30 @@ def analyse(known, produced, tested_hosts):
         "unstable": unstable_hosts(known, buckets["gone"]),
         "uniform": uniform_hosts(produced),
     }
+
+
+def already_reported_gone(events):
+    """
+    The codes we have already told the truth about once.
+
+    A finding that is missing tends to stay missing, so telling the
+    same story again every night would fill the Notebook without
+    adding a single new fact. We say it once, and count it every night
+    after that.
+    """
+    reported = set()
+
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        if event.get("event") != "finding_gone":
+            continue
+
+        code = event.get("fingerprint")
+        if code:
+            reported.add(code)
+
+    return reported
 
 
 def explain(change):
