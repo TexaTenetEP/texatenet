@@ -19,7 +19,9 @@ Nothing is deleted, because the Notebook is append only.
 
 The report never rounds a fact up. "We never asked" and "we asked and
 got bounced out of scope" are two different sentences, and both are
-printed. "New" and "seen before" are two different words too.
+printed. "New" and "seen before" are two different words too. And
+"it is gone" is a fourth thing again, which we only say when we went
+back and actually looked.
 
 Run it by hand with:   python hunt.py
 Or point it somewhere else:  TEXATENET_DOMAIN=example.com python hunt.py
@@ -29,6 +31,7 @@ import json
 import os
 
 import brain
+import changes
 import findings
 import gate
 import notebook
@@ -274,6 +277,33 @@ def _count_states(states):
     return counts
 
 
+def _bounced_once(book):
+    """
+    One entry per address we were bounced out of scope by.
+
+    The Notebook now keeps history, so the same address appears once
+    for every run. Printing it three times would make one fact look
+    like three, so we count instead.
+    """
+    order = []
+    counts = {}
+
+    for event in book.events():
+        if event.get("event") != "redirected_out_of_scope":
+            continue
+
+        host = event.get("host") or "?"
+
+        if host not in counts:
+            counts[host] = {"host": host, "times": 0,
+                            "reason": event.get("reason", "")}
+            order.append(host)
+
+        counts[host]["times"] += 1
+
+    return [counts[host] for host in order]
+
+
 def build_report(result, book):
     """A plain-English report. Nothing in it needs a security background."""
     domain = result["domain"]
@@ -282,10 +312,13 @@ def build_report(result, book):
     ranked = result["ranked"]
     produced = result["findings"]
     states = result.get("states") or {}
-    gone = result.get("gone") or []
     tested = result["tested"]
 
     counts = _count_states(states)
+
+    # What the platform is allowed to claim about everything it knew
+    # before. This is the only place that judgement is made.
+    change = changes.analyse(book.findings(), produced, tested)
 
     lines = []
     lines.append("=" * 68)
@@ -314,16 +347,17 @@ def build_report(result, book):
                      % (found["host"], found["status"], suffix))
     lines.append("")
 
-    bounced = [event for event in book.events()
-               if event.get("event") == "redirected_out_of_scope"]
+    bounced = _bounced_once(book)
 
     if bounced:
         lines.append("  These answered, then sent us somewhere we had NOT")
         lines.append("  approved. We did ask. Approving these domains would")
         lines.append("  let us see where they land:")
-        for event in bounced:
-            lines.append("    %-30s %s"
-                         % (event.get("host", ""), event.get("reason", "")))
+        for entry in bounced:
+            lines.append("    %-30s seen %d time%s"
+                         % (entry["host"], entry["times"],
+                            "" if entry["times"] == 1 else "s"))
+            lines.append("        %s" % entry["reason"])
         lines.append("")
 
     lines.append("STEP 3 - WHAT THE BRAIN RANKED FIRST")
@@ -345,11 +379,12 @@ def build_report(result, book):
     lines.append("")
 
     lines.append("STEP 5 - WHAT WE PROVED")
-    lines.append("  new this run          %d"
+    lines.append("  new this run            %d"
                  % counts.get(findings.STATE_NEW, 0))
-    lines.append("  seen on an earlier run %d"
+    lines.append("  seen on an earlier run  %d"
                  % counts.get(findings.STATE_SEEN_AGAIN, 0))
-    lines.append("  did not come back     %d" % len(gone))
+    lines.append("  did not come back       %d" % len(change["gone"]))
+    lines.append("  did not re-check        %d" % len(change["not_retested"]))
     lines.append("")
 
     if not produced:
@@ -379,13 +414,9 @@ def build_report(result, book):
             lines.append("      replay   : %s" % one["replay"])
     lines.append("")
 
-    if gone:
-        lines.append("  THESE WERE FOUND BEFORE AND DID NOT COME BACK")
-        lines.append("  We do not claim they are fixed. We only say they did")
-        lines.append("  not turn up this time, and a human should decide.")
-        for detail in gone:
-            lines.append("    %s on %s"
-                         % (detail.get("what"), detail.get("host")))
+    explanation = changes.explain(change)
+    if explanation:
+        lines.append(explanation)
         lines.append("")
 
     grouped = findings.group_by_root_cause(produced)
@@ -428,5 +459,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-
 
