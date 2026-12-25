@@ -1,26 +1,37 @@
-name: demo
+name: hunt
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "37 3 * * *"
   push:
     paths:
       - "gate.py"
       - "notebook.py"
       - "scanner.py"
       - "brain.py"
-      - "demo.py"
+      - "toolbox.py"
+      - "hunt.py"
       - ".github/workflows/demo.yml"
 
+permissions:
+  contents: read
+
 jobs:
-  demo:
+  hunt:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run the demo
-        run: python demo.py
+
+      - name: Run the hunt
+        env:
+          TEXATENET_DOMAIN: github.com
+          TEXATENET_TEST_LIMIT: "3"
+        run: python hunt.py
+
       - name: Save the results so we can download them
         if: always()
         uses: actions/upload-artifact@v4
