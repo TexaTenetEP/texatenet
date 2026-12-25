@@ -26,6 +26,9 @@ back and actually looked.
 The Notebook is also only allowed to say something once. A story that
 has already been told is counted, not told again.
 
+The result of a run is also written to hunt-result.json, which is how
+report.py builds the customer's file without running the hunt twice.
+
 Run it by hand with:   python hunt.py
 Or point it somewhere else:  TEXATENET_DOMAIN=example.com python hunt.py
 """
@@ -54,6 +57,9 @@ SCOPE_TEMPLATE = {
 }
 
 SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
+
+# The small file the customer report reads a finished run out of.
+RESULT_NAME = "hunt-result.json"
 
 
 # --------------------------------------------------------------------- scope
@@ -517,6 +523,36 @@ def build_report(result, book):
     return "\n".join(lines)
 
 
+# ------------------------------------------------------- what the report reads
+
+def save_result(result, path=RESULT_NAME):
+    """
+    Write the part of a finished run that the customer report needs.
+
+    report.py builds the file the customer opens. Running the whole
+    hunt a second time to fill it would cost another few hundred
+    requests, so the run hands its result over in a small file instead.
+
+    Only the keys the report actually reads are saved, and every one of
+    them is already plain text or a number, so this can never fail on a
+    set or a date.
+    """
+    saved = {
+        "domain": str(result.get("domain") or ""),
+        "stopped": bool(result.get("stopped")),
+        "tally": dict(result.get("tally") or {}),
+        "tested": list(result.get("tested") or []),
+        "findings": list(result.get("findings") or []),
+        "states": dict(result.get("states") or {}),
+        "from_notebook_only": False,
+    }
+
+    with open(path, "w") as handle:
+        json.dump(saved, handle)
+
+    return path
+
+
 def main():
     domain = os.environ.get("TEXATENET_DOMAIN", "github.com")
     test_limit = int(os.environ.get("TEXATENET_TEST_LIMIT", "3"))
@@ -524,6 +560,7 @@ def main():
     result = hunt(domain, test_limit=test_limit)
     book = notebook.Notebook("notebook.jsonl")
 
+    save_result(result)
     print(build_report(result, book))
 
 
