@@ -111,6 +111,7 @@ def _make_gate(approved_hosts=None, approved_domains=None, approved_ips=None,
 # ------------------------------------------------------------------ notebook
 
 class TestNotebook(unittest.TestCase):
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.book = notebook.Notebook(os.path.join(self.tmp, "notebook.jsonl"))
@@ -145,7 +146,8 @@ class TestNotebook(unittest.TestCase):
 
     def test_summary_is_readable(self):
         self.book.add_asset({"host": "api.example.com", "title": "API"})
-        self.book.add_finding({"title": "Old admin panel exposed", "severity": "high"})
+        self.book.add_finding({"title": "Old admin panel exposed",
+                               "severity": "high"})
 
         text = self.book.summary()
         self.assertIn("api.example.com", text)
@@ -155,18 +157,21 @@ class TestNotebook(unittest.TestCase):
 # ------------------------------------------------------------------- scanner
 
 class TestScanner(unittest.TestCase):
+
     @classmethod
     def setUpClass(cls):
         cls.server = HTTPServer(("127.0.0.1", 0), Handler)
         cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
         cls.thread.start()
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
 
-    def make_gate(self, approved_hosts=None, approved_domains=None, requests_per_second=50):
+    def make_gate(self, approved_hosts=None, approved_domains=None,
+                  requests_per_second=50):
         return _make_gate(
             approved_hosts=approved_hosts,
             approved_domains=approved_domains,
@@ -176,13 +181,15 @@ class TestScanner(unittest.TestCase):
 
     def test_candidate_urls_are_built_and_cleaned_up(self):
         urls = scanner.candidate_urls("Example.COM", ["api", "www", "api", ""])
-        self.assertEqual(urls, ["https://api.example.com", "https://www.example.com"])
+        self.assertEqual(urls, ["https://api.example.com",
+                                "https://www.example.com"])
 
     def test_finds_addresses_that_answer(self):
         traffic = self.make_gate()
-        base = f"http://127.0.0.1:{self.port}"
+        base = "http://127.0.0.1:%d" % self.port
 
-        results = scanner.probe(traffic, [base + "/", base + "/x", base + "/y"])
+        results = scanner.probe(traffic,
+                                [base + "/", base + "/x", base + "/y"])
 
         self.assertEqual(len(results), 3)
         self.assertTrue(all(r["answered"] for r in results))
@@ -199,7 +206,7 @@ class TestScanner(unittest.TestCase):
 
     def test_captures_title_and_software_name(self):
         traffic = self.make_gate()
-        base = f"http://127.0.0.1:{self.port}"
+        base = "http://127.0.0.1:%d" % self.port
 
         results = scanner.probe(traffic, [base + "/"])
 
@@ -207,16 +214,17 @@ class TestScanner(unittest.TestCase):
         self.assertEqual(results[0]["server"], "TexaTenet-Test")
 
 
-# ------------------------------------------------------- outcome classification
+# --------------------------------------------------- outcome classification
 
 class TestClassification(unittest.TestCase):
-    """A 404 or 400 must NOT be counted as a find. A 401 must be."""
+    """A 404 or a 400 must NOT be counted as a find. A 401 must be."""
 
     @classmethod
     def setUpClass(cls):
         cls.server = HTTPServer(("127.0.0.1", 0), StatusHandler)
         cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
         cls.thread.start()
 
     @classmethod
@@ -225,8 +233,8 @@ class TestClassification(unittest.TestCase):
 
     def outcome_for(self, code):
         traffic = _make_gate(approved_ips=["127.0.0.1"])
-        base = f"http://127.0.0.1:{self.port}"
-        result = scanner.probe(traffic, [f"{base}/{code}"])[0]
+        base = "http://127.0.0.1:%d" % self.port
+        result = scanner.probe(traffic, ["%s/%d" % (base, code)])[0]
         return result["outcome"]
 
     def test_200_is_answered(self):
@@ -245,7 +253,7 @@ class TestClassification(unittest.TestCase):
         self.assertEqual(self.outcome_for(400), "not-found")
 
     def test_a_broken_500_is_answered(self):
-        # Something is there. It is failing. That is not "nothing there".
+        # Something is there and it is failing. That is not "nothing there".
         self.assertEqual(self.outcome_for(500), "answered")
 
     def test_out_of_scope_is_blocked(self):
@@ -254,22 +262,25 @@ class TestClassification(unittest.TestCase):
         self.assertEqual(result["outcome"], "blocked")
 
     def test_could_not_connect_is_an_error(self):
-        # port 1 has nothing listening, so the connection fails
+        # Port 1 has nothing listening, so the connection fails.
         traffic = _make_gate(approved_ips=["127.0.0.1"])
         result = scanner.probe(traffic, ["http://127.0.0.1:1/"])[0]
         self.assertEqual(result["outcome"], "error")
 
     def test_run_keeps_only_real_finds(self):
         traffic = _make_gate(approved_ips=["127.0.0.1"])
-        base = f"http://127.0.0.1:{self.port}"
+        base = "http://127.0.0.1:%d" % self.port
 
-        results = scanner.probe(traffic, [f"{base}/200", f"{base}/404", f"{base}/403"])
+        results = scanner.probe(
+            traffic,
+            ["%s/200" % base, "%s/404" % base, "%s/403" % base])
         answered = [r for r in results if r["answered"]]
 
-        self.assertEqual(len(answered), 2)  # the 200 and the 403, not the 404
+        # The 200 and the 403 count. The 404 does not.
+        self.assertEqual(len(answered), 2)
 
 
-# --------------------------------------------------- asked versus never asked
+# ------------------------------------------------- asked versus never asked
 
 class TestRedirectHonesty(unittest.TestCase):
     """
@@ -283,7 +294,8 @@ class TestRedirectHonesty(unittest.TestCase):
     def setUpClass(cls):
         cls.server = HTTPServer(("127.0.0.1", 0), RedirectHandler)
         cls.port = cls.server.server_address[1]
-        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
         cls.thread.start()
 
     @classmethod
@@ -319,48 +331,44 @@ class TestRedirectHonesty(unittest.TestCase):
         self.assertEqual(outcomes, ["blocked", "redirected-out"])
 
 
-# ------------------------------------------------------ one rule, two files
+# ----------------------------------------------------- one rule, two files
 
 class TestOneRule(unittest.TestCase):
     """
-    BUG B: the scanner and the toolbox used to disagree about a 500.
-    One called it "nothing there", the other called it "something there".
+    The scanner and the toolbox used to disagree about a 500. One called
+    it "nothing there", the other called it "something there".
 
     This walks every status code from 0 to 599 and fails if they ever
-    drift apart again. It means the bug cannot come back silently.
+    drift apart again, so the bug cannot come back quietly.
     """
+
+    def record_for(self, code):
+        return {
+            "allowed": True,
+            "error": "",
+            "status": code,
+            "reason": "",
+            "hops": [{"url": "https://example.test/", "allowed": True}],
+        }
 
     def test_both_files_agree_about_every_status_code(self):
         for code in range(0, 600):
-            record = {
-                "allowed": True,
-                "error": "",
-                "status": code,
-                "reason": "",
-                "hops": [{"url": "https://example.test/", "allowed": True}],
-            }
-
-            from_scanner = scanner.classify(record)[0]
+            from_scanner = scanner.classify(self.record_for(code))[0]
             from_toolbox = toolbox.classify(code)
 
-            self.assertEqual(from_scanner, from_toolbox,
-                             "code %d: scanner says %s, toolbox says %s"
-                             % (code, from_scanner, from_toolbox))
+            self.assertEqual(
+                from_scanner, from_toolbox,
+                "code %d: scanner says %s but toolbox says %s"
+                % (code, from_scanner, from_toolbox))
 
     def test_the_rule_never_invents_a_new_word(self):
         allowed_words = {"answered", "not-found", "error"}
 
         for code in range(0, 600):
-            record = {
-                "allowed": True,
-                "error": "",
-                "status": code,
-                "reason": "",
-                "hops": [{"url": "https://example.test/", "allowed": True}],
-            }
-            self.assertIn(scanner.classify(record)[0], allowed_words)
+            outcome = scanner.classify(self.record_for(code))[0]
+            self.assertIn(outcome, allowed_words)
 
 
 if __name__ == "__main__":
     unittest.main()
- the 200 and the 403, not the 404
+
